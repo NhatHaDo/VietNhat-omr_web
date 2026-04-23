@@ -1,0 +1,18 @@
+# Python - Loại bỏ các file biên dịch và môi trường ảo
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+env/
+venv/
+
+# Node.js - Loại bỏ thư viện frontend cực nặng
+node_modules/
+dist/
+.eslintcache
+
+# Project specific - Loại bỏ các file kết quả và file tạm trong screenshot của bạn
+workdir/
+test_output/
+test_run/
+.DS_Store

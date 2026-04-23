@@ -1,0 +1,119 @@
+{
+  "pageDimensions": [1000, 1414],
+  "bubbleDimensions": [19, 19],
+  "preProcessors": [
+  ],
+  "fieldBlocks": {
+
+    "CCCD": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": ["cccd01..12"],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [98, 395]
+    },
+
+    "SoBaoDanh": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": ["sbd1..4"],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [367, 395]
+    },
+
+    "MaDe": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": ["made1..3"],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [470, 395]
+    },
+
+    "CaThi": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": ["cathi1..2"],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [551, 395]
+    },
+
+    "MaCTDT": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": ["mactdt1..2"],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [655, 395]
+    },
+
+    "Tu_Chon": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": ["tc01..02"],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [755, 395]
+    },
+
+    "BatBuoc_Toan": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["toan01..15"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [120, 824]
+    },
+
+    "BatBuoc_PTBV": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["ptbv01..05"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [324, 824]
+    },
+
+    "TuChon_VatLy": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["vl01..10"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [325, 996]
+    },
+
+    "TuChon_HoaHoc": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["hh01..10"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [531, 824]
+    },
+
+    "TuChon_SinhHoc_1_5": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["sh01..05"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [531, 1142]
+    },
+
+    "TuChon_SinhHoc_6_10": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["sh06..10"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [735, 824]
+    },
+
+    "TuChon_CNNN": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": ["cnnn01..10"],
+      "bubbleDimensions": [32, 26],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [734, 996]
+    }
+  }
+}
