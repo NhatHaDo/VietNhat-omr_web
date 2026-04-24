@@ -14,7 +14,7 @@ import sys
 import uuid
 from pathlib import Path
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -138,12 +138,11 @@ async def grade_papers(
         rows = []
         with open(out_csv, newline="", encoding="utf-8") as f:
             for row in csv.DictReader(f):
-                # Đọc ảnh đã xử lý từ output_path (OMRChecker lưu CheckedOMR ở đây)
                 output_path = row.get("output_path", "")
                 row["checked_image"] = read_image_as_base64(output_path)
                 rows.append(row)
 
-        # 9. Normalize answers để trả về frontend (bỏ leading zeros như grade.py làm)
+        # 9. Normalize answers để trả về frontend
         import re
         normalized_answers = {}
         for k, v in key_data.get("answers", {}).items():
@@ -154,7 +153,7 @@ async def grade_papers(
             "job_id":  job_id,
             "count":   len(rows),
             "rows":    rows,
-            "answers": normalized_answers,   # FIX: trả answers về để DetailModal dùng
+            "answers": normalized_answers,
         })
 
     except HTTPException:
@@ -178,3 +177,57 @@ def download_excel(job_id: str):
 @app.get("/health")
 def health():
     return {"status": "ok"}
+
+
+@app.put("/config")
+def update_detection_config(config: dict = Body(...)):
+    """Cập nhật threshold OMR từ tab Detection trong React."""
+    config_path = OMR_CORE / "config.json"
+
+    if config_path.exists():
+        existing = json.loads(config_path.read_text())
+    else:
+        existing = {}
+
+    THRESHOLD_KEYS = {"GLOBAL_THRESHOLD_VALUE", "MIN_JUMP", "JUMP_DELTA", "MIN_GAP"}
+    BOOL_KEYS      = {"auto_align", "save_detections"}
+
+    if "threshold_params" not in existing:
+        existing["threshold_params"] = {}
+
+    for key in THRESHOLD_KEYS:
+        if key in config:
+            existing["threshold_params"][key] = config[key]
+
+    for key in BOOL_KEYS:
+        if key in config:
+            existing[key] = config[key]
+
+    config_path.write_text(json.dumps(existing, indent=2, ensure_ascii=False))
+
+    return {
+        "status": "ok",
+        "message": "Cấu hình đã lưu. Áp dụng cho lần chấm tiếp theo.",
+    }
+
+
+@app.get("/config")
+def get_detection_config():
+    """Đọc config hiện tại để hiển thị trong tab Detection."""
+    config_path = OMR_CORE / "config.json"
+    if not config_path.exists():
+        return {"GLOBAL_THRESHOLD_VALUE": 200, "MIN_JUMP": 155,
+                "JUMP_DELTA": 20, "MIN_GAP": 30,
+                "auto_align": False, "save_detections": True}
+
+    cfg = json.loads(config_path.read_text())
+    tp  = cfg.get("threshold_params", {})
+
+    return {
+        "GLOBAL_THRESHOLD_VALUE": tp.get("GLOBAL_THRESHOLD_VALUE", 200),
+        "MIN_JUMP":               tp.get("MIN_JUMP",               155),
+        "JUMP_DELTA":             tp.get("JUMP_DELTA",              20),
+        "MIN_GAP":                tp.get("MIN_GAP",                 30),
+        "auto_align":             cfg.get("auto_align",            False),
+        "save_detections":        cfg.get("save_detections",       True),
+    }
