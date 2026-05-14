@@ -1,4 +1,5 @@
 import os
+from pathlib import Path
 
 import cv2
 import numpy as np
@@ -42,6 +43,8 @@ class CropOnMarkers(ImagePreprocessor):
         self.marker_rescale_steps = int(marker_ops.get("marker_rescale_steps", 10))
         self.apply_erode_subtract = marker_ops.get("apply_erode_subtract", True)
         self.marker = self.load_marker(marker_ops, config)
+        self.last_marker_centres = []
+        self.last_transform_size = None
 
     def __str__(self):
         return self.marker_path
@@ -50,6 +53,188 @@ class CropOnMarkers(ImagePreprocessor):
         return [self.marker_path]
 
     def apply_filter(self, image, file_path):
+        config = self.tuning_config
+        image_instance_ops = self.image_instance_ops
+        contour_result = self.detect_corner_markers_by_contour(image, file_path)
+        if contour_result is None:
+            logger.error(
+                f"[marker-detect] failed file={file_path}. No valid corner marker in all 4 quadrants."
+            )
+            return None
+
+        centres, debug_overlay = contour_result
+        self.last_marker_centres = centres
+        image = ImageUtils.four_point_transform(image, np.array(centres, dtype="float32"))
+        self.last_transform_size = [int(image.shape[1]), int(image.shape[0])]
+        logger.info(
+            f"[marker-detect] centers={centres} transform_size={self.last_transform_size}"
+        )
+        image_instance_ops.append_save_img(2, debug_overlay)
+        return image
+
+    def detect_corner_markers_by_contour(self, image, file_path):
+        gray = image if len(image.shape) == 2 else cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+        h, w = gray.shape[:2]
+        image_area = float(w * h)
+        blurred = cv2.GaussianBlur(gray, (5, 5), 0)
+        _, binary = cv2.threshold(
+            blurred, 0, 255, cv2.THRESH_BINARY_INV + cv2.THRESH_OTSU
+        )
+        contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+
+        debug = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+        min_area = image_area * 0.00012
+        max_area = image_area * 0.04
+        center_left, center_right = w * 0.2, w * 0.8
+        center_top, center_bottom = h * 0.2, h * 0.8
+        outer_left, outer_right = w * 0.35, w * 0.65
+        outer_top, outer_bottom = h * 0.35, h * 0.65
+        expected_corners = {
+            "TL": (0.0, 0.0),
+            "TR": (float(w), 0.0),
+            "BL": (0.0, float(h)),
+            "BR": (float(w), float(h)),
+        }
+        quadrant_candidates = {"TL": [], "TR": [], "BL": [], "BR": []}
+        rejected = []
+
+        for contour in contours:
+            area = cv2.contourArea(contour)
+            x, y, bw, bh = cv2.boundingRect(contour)
+            if bw <= 0 or bh <= 0:
+                rejected.append((contour, "size"))
+                continue
+            cx, cy = x + bw / 2.0, y + bh / 2.0
+            aspect = bw / float(bh)
+            fill_ratio = area / float(bw * bh)
+            peri = cv2.arcLength(contour, True)
+            approx = cv2.approxPolyDP(contour, 0.04 * peri, True)
+
+            reject_reason = None
+            if area < min_area or area > max_area:
+                reject_reason = "area"
+            elif not (0.8 < aspect < 1.2):
+                reject_reason = "aspect"
+            elif not (0.35 < fill_ratio <= 1.05):
+                reject_reason = "fill"
+            elif len(approx) < 4 or len(approx) > 10:
+                reject_reason = "shape"
+            elif center_left < cx < center_right and center_top < cy < center_bottom:
+                reject_reason = "center"
+
+            if reject_reason:
+                rejected.append((contour, reject_reason))
+                continue
+
+            if cx < w / 2 and cy < h / 2:
+                quadrant = "TL"
+            elif cx >= w / 2 and cy < h / 2:
+                quadrant = "TR"
+            elif cx < w / 2 and cy >= h / 2:
+                quadrant = "BL"
+            else:
+                quadrant = "BR"
+
+            in_outer_corner = (
+                (quadrant == "TL" and cx <= outer_left and cy <= outer_top)
+                or (quadrant == "TR" and cx >= outer_right and cy <= outer_top)
+                or (quadrant == "BL" and cx <= outer_left and cy >= outer_bottom)
+                or (quadrant == "BR" and cx >= outer_right and cy >= outer_bottom)
+            )
+            if not in_outer_corner:
+                rejected.append((contour, "inner"))
+                continue
+
+            ex, ey = expected_corners[quadrant]
+            corner_distance = np.hypot(cx - ex, cy - ey)
+            normalized_distance = corner_distance / max(1.0, np.hypot(w, h))
+            score = area * fill_ratio / (1.0 + normalized_distance * 8.0)
+            quadrant_candidates[quadrant].append({
+                "contour": contour,
+                "center": [float(cx), float(cy)],
+                "box": [int(x), int(y), int(bw), int(bh)],
+                "area": float(area),
+                "fill_ratio": float(fill_ratio),
+                "score": float(score),
+            })
+
+        for contour, reason in rejected:
+            cv2.drawContours(debug, [contour], -1, (0, 0, 255), 1)
+            x, y, bw, bh = cv2.boundingRect(contour)
+            if bw >= 8 and bh >= 8:
+                cv2.putText(
+                    debug,
+                    reason,
+                    (x, max(10, y - 3)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.35,
+                    (0, 0, 255),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+        selected = {}
+        for quadrant, candidates in quadrant_candidates.items():
+            if not candidates:
+                continue
+            candidates.sort(key=lambda item: item["score"], reverse=True)
+            selected[quadrant] = candidates[0]
+            for candidate in candidates[1:]:
+                cv2.drawContours(debug, [candidate["contour"]], -1, (0, 165, 255), 1)
+
+        if set(selected.keys()) != {"TL", "TR", "BL", "BR"}:
+            logger.warning(
+                f"[marker-detect] incomplete quadrants file={file_path} found={sorted(selected.keys())}"
+            )
+            self.save_marker_debug_image(debug, file_path)
+            return None
+
+        label_order = ["TL", "TR", "BR", "BL"]
+        centres = []
+        for label in label_order:
+            candidate = selected[label]
+            cx, cy = candidate["center"]
+            centres.append([cx, cy])
+            cv2.drawContours(debug, [candidate["contour"]], -1, (0, 255, 0), 3)
+            cv2.circle(debug, (int(round(cx)), int(round(cy))), 7, (255, 0, 0), -1)
+            cv2.putText(
+                debug,
+                label,
+                (int(round(cx)) + 8, int(round(cy)) - 8),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.75,
+                (0, 255, 0),
+                2,
+                cv2.LINE_AA,
+            )
+
+        logger.info(
+            "[marker-detect] accepted="
+            + str({
+                label: {
+                    "center": selected[label]["center"],
+                    "box": selected[label]["box"],
+                    "area": round(selected[label]["area"], 2),
+                    "fill_ratio": round(selected[label]["fill_ratio"], 3),
+                    "score": round(selected[label]["score"], 2),
+                }
+                for label in label_order
+            })
+        )
+        self.save_marker_debug_image(debug, file_path)
+        return centres, debug
+
+    @staticmethod
+    def save_marker_debug_image(debug_image, file_path):
+        try:
+            path = Path(str(file_path))
+            out_path = path.with_name("debug_marker_detect.jpg")
+            cv2.imwrite(str(out_path), debug_image)
+            logger.info(f"[marker-detect] debug_overlay={out_path}")
+        except Exception as exc:
+            logger.warning(f"[marker-detect] failed to save debug overlay: {exc}")
+
+    def apply_filter_template_match_legacy(self, image, file_path):
         config = self.tuning_config
         image_instance_ops = self.image_instance_ops
         image_eroded_sub = ImageUtils.normalize_util(
@@ -155,10 +340,15 @@ class CropOnMarkers(ImagePreprocessor):
 
         logger.info(quarter_match_log)
         logger.info(f"Optimal Scale: {best_scale}")
+        self.last_marker_centres = centres
         # analysis data
         self.threshold_circles.append(sum_t / 4)
 
         image = ImageUtils.four_point_transform(image, np.array(centres))
+        self.last_transform_size = [int(image.shape[1]), int(image.shape[0])]
+        logger.info(
+            f"[marker-detect] centers={centres} transform_size={self.last_transform_size}"
+        )
         # appendSaveImg(1,image_eroded_sub)
         # appendSaveImg(1,image_norm)
 

@@ -28,21 +28,23 @@ VALID_MCQ    = {"A", "B", "C", "D"}
 VALID_DIGITS = set("0123456789")
 
 
+def keep_raw_answer(raw: str) -> str:
+    val = str(raw).strip().upper()
+    if not val or val in ("NAN", "NONE", ""):
+        return ""
+    return val
+
+
 def clean_answer(raw: str, field_type: str = "mcq") -> str:
     val = str(raw).strip().upper()
     if not val or val in ("NAN", "NONE", ""):
         return ""
     if field_type == "mcq":
-        # ── THAY ĐỔI CHÍNH: invalid (tô nhiều ô, dấu tích, v.v.) → bỏ trống ──
-        # Nếu kết quả có nhiều hơn 1 ký tự (vd "AB", "BC") hoặc không phải
-        # A/B/C/D → coi như bỏ trống, không tính điểm
-        if len(val) > 1:
-            return ""   # ← trước đây trả về val (giữ nguyên "AB"), giờ → ""
-        if val not in VALID_MCQ:
-            return ""
+        # Với custom template, bubble values có thể là bất kỳ chuỗi nào (Đúng, Sai, A, B, C...)
+        # Chúng ta để việc so sánh student == correct quyết định đúng sai.
         return val
     if field_type == "digit":
-        return val if val in VALID_DIGITS else ""
+        return val if all(c in VALID_DIGITS for c in val) else ""
     return val
 
 
@@ -51,25 +53,28 @@ def norm_key(k: str) -> str:
     return re.sub(r'(\d+)$', lambda m: str(int(m.group(1))), k.lower())
 
 
-def load_answer_key(path: str) -> tuple[dict, dict]:
+def load_answer_key(path: str) -> tuple[dict, dict, dict]:
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     scoring = data.get("scoring", {"correct": 1.0, "wrong": -0.25, "unanswered": 0.0})
     raw_ans  = data.get("answers", {})
     answers  = {norm_key(k): str(v).strip().upper() for k, v in raw_ans.items()}
-    return answers, scoring
+    # Dùng sections từ frontend nếu có, nếu không fallback về mặc định
+    sections = data.get("answerSections", SECTION_MAP)
+    return answers, scoring, sections
 
 
-def grade_row(row: dict, answers: dict, scoring: dict) -> dict:
+def grade_row(row: dict, answers: dict, scoring: dict, sections: dict) -> dict:
     result = dict(row)
     total  = 0.0
 
-    for section, fields in SECTION_MAP.items():
+    for section, fields in sections.items():
         sec_score = 0.0
         for field in fields:
-            nk      = norm_key(field)
-            raw_val = row.get(nk, row.get(field, ""))
-            student = clean_answer(raw_val, "mcq")
-            correct = answers.get(nk, "")
+            nk         = norm_key(field)
+            raw_val    = row.get(nk, row.get(field, ""))
+            raw_student= str(raw_val).strip().upper()
+            student    = clean_answer(raw_student, "mcq")
+            correct    = answers.get(nk, "")
 
             if not correct:
                 # câu không có trong đáp án → bỏ qua
@@ -83,7 +88,7 @@ def grade_row(row: dict, answers: dict, scoring: dict) -> dict:
             else:
                 sec_score += scoring.get("wrong", -0.25)
 
-            result[nk] = student  # ghi lại giá trị đã làm sạch
+            result[nk] = student if student else raw_student
 
         result[f"{section}_score"] = round(sec_score, 2)
         total += sec_score
@@ -113,7 +118,7 @@ def main():
         print(f"[grade.py] Không tìm thấy file: {args.results}", file=sys.stderr)
         sys.exit(1)
 
-    answers, scoring = load_answer_key(args.key)
+    answers, scoring, sections = load_answer_key(args.key)
 
     all_rows = []
     for rf in results_files:
@@ -125,12 +130,17 @@ def main():
                 for k, v in row.items():
                     nk = norm_key(k)
                     ftype = detect_field_type(nk)
-                    normalized[nk] = clean_answer(v, ftype) if ftype != "other" else v
+                    if ftype == "mcq":
+                        normalized[nk] = keep_raw_answer(v)
+                    elif ftype == "digit":
+                        normalized[nk] = clean_answer(v, ftype)
+                    else:
+                        normalized[nk] = v
                 normalized["file_id"]      = row.get("file_id", rf.stem)
                 normalized["output_path"]  = row.get("output_path", "")
                 all_rows.append(normalized)
 
-    scored = [grade_row(r, answers, scoring) for r in all_rows]
+    scored = [grade_row(r, answers, scoring, sections) for r in all_rows]
 
     if not scored:
         print("[grade.py] Không có dữ liệu để chấm.", file=sys.stderr)

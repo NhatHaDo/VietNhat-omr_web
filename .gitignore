@@ -1,18 +1,49 @@
-# Python - Loại bỏ các file biên dịch và môi trường ảo
+# =========================
+# OS / Editor
+# =========================
+.DS_Store
+.cursor/
+.windsurf/
+
+# =========================
+# Python cache / tooling
+# =========================
 __pycache__/
 *.py[cod]
 *$py.class
-.venv/
-env/
-venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 
-# Node.js - Loại bỏ thư viện frontend cực nặng
+# =========================
+# Python virtual environments
+# =========================
+.venv/
+venv/
+env/
+backend/.venv/
+backend/.venv310/
+backend/.venv311/
+
+# =========================
+# Node / frontend artifacts
+# =========================
 node_modules/
+frontend/node_modules/
 dist/
+frontend/build/
 .eslintcache
 
-# Project specific - Loại bỏ các file kết quả và file tạm trong screenshot của bạn
-workdir/
+# =========================
+# Runtime outputs / logs
+# =========================
+backend/workdir/
+backend/server.log
+*.log
+
+# =========================
+# Temp / local snapshots
+# =========================
 test_output/
 test_run/
-.DS_Store
+docs/snapshots/*.tmp

@@ -130,7 +130,7 @@ def process_dir(
             Path(exclude_file) for exclude_file in evaluation_config.get_exclude_files()
         )
 
-    omr_files = [f for f in omr_files if f not in excluded_files]
+    omr_files = [f for f in omr_files if f not in excluded_files and f.name.lower() != "omr_marker.jpg"]
 
     if omr_files:
         if not template:

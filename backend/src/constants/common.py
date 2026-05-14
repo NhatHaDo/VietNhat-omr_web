@@ -45,6 +45,14 @@ FIELD_TYPES = {
         "bubbleValues": ["E", "D", "C", "B", "A"],
         "direction": "horizontal",
     },
+    "QTYPE_TRUE_FALSE": {
+        "bubbleValues": ["Đúng", "Sai"],
+        "direction": "horizontal",
+    },
+    "QTYPE_YES_NO": {
+        "bubbleValues": ["Yes", "No"],
+        "direction": "horizontal",
+    },
     #
     # You can create and append custom field types here-
     #

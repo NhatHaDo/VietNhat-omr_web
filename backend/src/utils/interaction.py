@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import sys
 
 import cv2
 from screeninfo import get_monitors
@@ -6,7 +7,19 @@ from screeninfo import get_monitors
 from src.logger import logger
 from src.utils.image import ImageUtils
 
-monitor_window = get_monitors()[0]
+class _FallbackMonitor:
+    width = 1920
+    height = 1080
+
+
+if sys.platform == "darwin":
+    monitor_window = _FallbackMonitor()
+else:
+    try:
+        monitor_window = get_monitors()[0]
+    except Exception as exc:
+        logger.warning(f"Cannot detect monitor size; using 1920x1080 fallback: {exc}")
+        monitor_window = _FallbackMonitor()
 
 
 @dataclass

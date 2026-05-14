@@ -45,6 +45,14 @@ TEMPLATE_SCHEMA = {
             **two_positive_integers,
             "description": "The dimensions of the overlay bubble area: [width, height]",
         },
+        "use_markers": {
+            "type": "boolean",
+            "description": "Whether this template expects marker-based normalization.",
+        },
+        "marker_type": {
+            "type": "string",
+            "description": "Marker family used by marker-based normalization.",
+        },
         "customLabels": {
             "description": "The customLabels contain fields that need to be joined together before generating the results sheet",
             "type": "object",

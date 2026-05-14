@@ -6,6 +6,10 @@
  Github: https://github.com/Udayraj123
 
 """
+import json
+import os
+import time
+
 from src.constants.common import FIELD_TYPES
 from src.core import ImageInstanceOps
 from src.logger import logger
@@ -15,6 +19,31 @@ from src.utils.parsing import (
     open_template_with_defaults,
     parse_fields,
 )
+
+_AGENT_DEBUG_LOG_PATH = "/Users/choconhatha/Downloads/vju-omr-web/.cursor/debug-fec88f.log"
+
+
+def _agent_log(*, hypothesisId, location, message, data=None, runId="pre-fix"):
+    try:
+        payload = {
+            "sessionId": "fec88f",
+            "runId": runId,
+            "hypothesisId": hypothesisId,
+            "location": location,
+            "message": message,
+            "data": data or {},
+            "timestamp": int(time.time() * 1000),
+        }
+        os.makedirs(os.path.dirname(_AGENT_DEBUG_LOG_PATH), exist_ok=True)
+        with open(_AGENT_DEBUG_LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except Exception:
+        try:
+            logger.warning(
+                f"agent_debug_log_failed path={_AGENT_DEBUG_LOG_PATH} location={location}"
+            )
+        except Exception:
+            pass
 
 
 class Template:
@@ -45,6 +74,21 @@ class Template:
                 "pageDimensions",
             ],
         )
+
+        # region agent log
+        _agent_log(
+            hypothesisId="H1",
+            location="backend/src/template.py:Template.__init__",
+            message="Loaded template basics",
+            data={
+                "templatePath": str(template_path),
+                "pageDimensions": self.page_dimensions,
+                "globalBubbleDimensions": self.bubble_dimensions,
+                "preProcessors": [p.get("name") for p in (pre_processors_object or [])],
+                "fieldBlocksCount": len((field_blocks_object or {}).keys()),
+            },
+        )
+        # endregion agent log
 
         self.parse_output_columns(output_columns_array)
         self.setup_pre_processors(pre_processors_object, template_path.parent)
@@ -201,8 +245,26 @@ class Template:
             or block_start_x < 0
             or block_start_y < 0
         ):
+            # region agent log
+            _agent_log(
+                hypothesisId="H2",
+                location="backend/src/template.py:Template.validate_parsed_labels",
+                message="Overflowing field block detected",
+                data={
+                    "blockName": block_name,
+                    "origin": block_instance.origin,
+                    "dimensions": block_instance.dimensions,
+                    "blockEnd": [block_end_x, block_end_y],
+                    "pageDimensions": self.page_dimensions,
+                    "parsedFieldLabelsCount": len(
+                        getattr(block_instance, "parsed_field_labels", []) or []
+                    ),
+                },
+            )
+            # endregion agent log
             raise Exception(
                 f"Overflowing field block '{block_name}' with origin {block_instance.origin} and dimensions {block_instance.dimensions} in template with dimensions {self.page_dimensions}"
+                f" | debug={{'cwd':{repr(os.getcwd())},'module':{repr(__file__)},'logPath':{repr(_AGENT_DEBUG_LOG_PATH)}}}"
             )
 
     def __str__(self):
@@ -282,6 +344,27 @@ class FieldBlock:
             if (direction == "vertical")
             else [values_dimension, fields_dimension]
         )
+
+        # region agent log
+        _agent_log(
+            hypothesisId="H3",
+            location="backend/src/template.py:FieldBlock.calculate_block_dimensions",
+            message="Computed field block dimensions",
+            data={
+                "blockName": getattr(self, "name", None),
+                "direction": direction,
+                "origin": getattr(self, "origin", None),
+                "bubbleDimensions": bubble_dimensions,
+                "bubblesGap": bubbles_gap,
+                "labelsGap": labels_gap,
+                "bubbleValuesCount": len(bubble_values or []),
+                "parsedFieldLabelsCount": len(getattr(self, "parsed_field_labels", []) or []),
+                "computedValuesDimension": values_dimension,
+                "computedFieldsDimension": fields_dimension,
+                "finalDimensions": self.dimensions,
+            },
+        )
+        # endregion agent log
 
     def generate_bubble_grid(
         self,
