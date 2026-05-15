@@ -7,7 +7,6 @@ easyocr
 opencv-python
 openpyxl
 PyMuPDF
-reportlab
 numpy
 pandas
 Pillow

@@ -1,8 +1,6 @@
 # =========================
 # OS / Editor
 # =========================
-.env
-.env.*
 .DS_Store
 .cursor/
 .windsurf/
@@ -40,11 +38,6 @@ frontend/build/
 # Runtime outputs / logs
 # =========================
 backend/workdir/
-backend/data/
-backend/ai_grading/debug/*
-!backend/ai_grading/debug/.gitkeep
-backend/ai_grading/temp/*
-!backend/ai_grading/temp/.gitkeep
 backend/server.log
 *.log
 

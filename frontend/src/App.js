@@ -1,7 +1,6 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
-import AIGradingPage from "./ai_grading/AIGradingPage";
 
-const API_BASE = process.env.REACT_APP_API_BASE || "http://localhost:8000";
+const API_BASE = "http://localhost:8000";
 const API = API_BASE;
 
 const SECTIONS = {
@@ -165,29 +164,11 @@ const makeFieldLabels = (prefix, start, count) => {
   return `${safePrefix}${safeStart}..${safeStart + safeCount - 1}`;
 };
 
-const isIntFieldType = fieldType => ["QTYPE_INT", "QTYPE_INT_FROM_1"].includes(String(fieldType || ""));
-const isIntArea = area => isIntFieldType(area?.fieldType);
-const fixedPhysicalColsForArea = area => {
-  const semanticType = String(area?.semanticType || "");
-  if (semanticType === "MCQ4") return 4;
-  if (semanticType === "TRUE_FALSE" || semanticType === "YES_NO") return 2;
-  return null;
-};
-const geometryRowsForArea = area => {
-  const rows = Math.max(1, Number(area?.physicalRows) || 1);
-  return isIntArea(area) ? 10 : rows;
-};
-const displayRowsForArea = area => {
-  const rows = Math.max(1, Number(area?.physicalRows) || 1);
-  return isIntArea(area) ? Math.min(rows, 10) : rows;
-};
-const geometryColsForArea = area => Math.max(1, fixedPhysicalColsForArea(area) || Number(area?.physicalCols) || 1);
-
 const physicalCountForArea = area => {
   const direction = directionForArea(area);
   return direction === "vertical"
-    ? geometryColsForArea(area)
-    : displayRowsForArea(area);
+    ? Math.max(1, Number(area?.physicalCols) || 1)
+    : Math.max(1, Number(area?.physicalRows) || 1);
 };
 
 const labelsFromPhysicalGrid = area => makeFieldLabels(
@@ -290,34 +271,29 @@ const fitGridToBox = area => {
   const boxH = Math.max(1, y2 - y1);
   const direction = directionForArea(area);
   const physicalRows = Math.max(1, Number(area?.physicalRows) || 1);
-  const geometryRows = geometryRowsForArea({ ...area, physicalRows });
-  const physicalCols = geometryColsForArea(area);
+  const physicalCols = Math.max(1, Number(area?.physicalCols) || 1);
   const bw = Math.max(1, Math.floor((boxW / physicalCols) * 0.75));
-  const bh = Math.max(1, Math.floor((boxH / geometryRows) * 0.75));
+  const bh = Math.max(1, Math.floor((boxH / physicalRows) * 0.75));
   const next = {
     ...area,
-    physicalRows,
-    physicalCols,
     origin: [Math.round(x1), Math.round(y1)],
     originEdited: true,
     bubbleDimensions: [Math.round(bw), Math.round(bh)],
-    labelCount: physicalCountForArea({ ...area, physicalRows, physicalCols }),
-    fieldLabels: area.fieldLabelsManual ? area.fieldLabels : labelsFromPhysicalGrid({ ...area, physicalRows, physicalCols }),
+    labelCount: physicalCountForArea(area),
+    fieldLabels: area.fieldLabelsManual ? area.fieldLabels : labelsFromPhysicalGrid(area),
   };
   if (direction === "vertical") {
     next.labelsGap = physicalCols > 1 ? Math.max(0, Math.floor((boxW - bw) / (physicalCols - 1))) : 0;
-    next.bubblesGap = geometryRows > 1 ? Math.max(0, Math.floor((boxH - bh) / (geometryRows - 1))) : 0;
+    next.bubblesGap = physicalRows > 1 ? Math.max(0, Math.floor((boxH - bh) / (physicalRows - 1))) : 0;
   } else {
     next.bubblesGap = physicalCols > 1 ? Math.max(0, Math.floor((boxW - bw) / (physicalCols - 1))) : 0;
-    next.labelsGap = geometryRows > 1 ? Math.max(0, Math.floor((boxH - bh) / (geometryRows - 1))) : 0;
+    next.labelsGap = physicalRows > 1 ? Math.max(0, Math.floor((boxH - bh) / (physicalRows - 1))) : 0;
   }
   return next;
 };
 
 const syncPhysicalGrid = (area, patch = {}) => {
   const next = { ...area, ...patch };
-  const fixedCols = fixedPhysicalColsForArea(next);
-  if (fixedCols) next.physicalCols = fixedCols;
   next.labelCount = physicalCountForArea(next);
   if (!next.fieldLabelsManual) next.fieldLabels = labelsFromPhysicalGrid(next);
   return next.autoFit === false ? next : fitGridToBox(next);
@@ -327,12 +303,6 @@ const bubbleOutsideBox = (bubble, box) => {
   if (!bubble || !Array.isArray(box) || box.length !== 4) return false;
   const [x1, y1, x2, y2] = box.map(Number);
   return bubble.x < x1 || bubble.y < y1 || bubble.x + bubble.w > x2 || bubble.y + bubble.h > y2;
-};
-
-const previewBubbleVisibleForArea = (area, bubble) => {
-  if (!isIntArea(area)) return true;
-  const valueIndex = FIELD_TYPE_OPTIONS[area.fieldType]?.values.indexOf(String(bubble?.value)) ?? -1;
-  return valueIndex < 0 || valueIndex < displayRowsForArea(area);
 };
 
 const answerSectionsFromTemplate = (template, areas = []) => {
@@ -394,24 +364,6 @@ const answerSectionsFromTemplate = (template, areas = []) => {
   return { sections, questionOptions };
 };
 
-const answerSectionsFromAnswerFields = (answerFields = []) => {
-  const sections = {};
-  const questionOptions = {};
-  (answerFields || []).forEach(field => {
-    const rawKey = String(field?.key || "").trim();
-    if (!rawKey) return;
-    const key = normKey(rawKey);
-    const sectionTitle = String(field?.blockName || "Custom").trim() || "Custom";
-    if (!sections[sectionTitle]) sections[sectionTitle] = [];
-    if (!sections[sectionTitle].includes(key)) sections[sectionTitle].push(key);
-    const options = Array.isArray(field?.options) && field.options.length
-      ? field.options.map(opt => String(opt))
-      : ["A", "B", "C", "D"];
-    questionOptions[key] = options;
-  });
-  return { sections, questionOptions };
-};
-
 function classify(student, correct) {
   if (!student) return "empty";
   if (student.length > 1) return "invalid";
@@ -440,228 +392,7 @@ function analyzeErrors(rows, sections = SECTIONS) {
   });
 }
 
-function authHeaders(token) {
-  return token ? { Authorization: `Bearer ${token}` } : {};
-}
-
-function AuthPage({ onAuth }) {
-  const [mode, setMode] = useState("login");
-  const [name, setName] = useState("");
-  const [email, setEmail] = useState("");
-  const [password, setPassword] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState("");
-
-  const submit = async e => {
-    e.preventDefault();
-    setLoading(true);
-    setError("");
-    try {
-      const res = await fetch(`${API}/auth/${mode === "login" ? "login" : "register"}`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name, email, password }),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không thể xác thực tài khoản");
-      onAuth(data);
-    } catch (err) {
-      setError(err.message);
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <div style={{ minHeight: "100vh", background: "#f5f7fb", display: "grid", placeItems: "center", padding: 20, boxSizing: "border-box" }}>
-      <form onSubmit={submit} style={{ width: "100%", maxWidth: 420, background: "#fff", border: "1px solid #d8e1ec", borderRadius: 12, padding: 24, boxShadow: "0 10px 30px #0001" }}>
-        <div style={{ marginBottom: 20 }}>
-          <div style={{ fontSize: 22, fontWeight: 800, color: "#1f2937" }}>VJU OMR</div>
-          <div style={{ fontSize: 13, color: "#667085", marginTop: 4 }}>{mode === "login" ? "Đăng nhập để quản lý kỳ thi và chấm bài" : "Tạo tài khoản giáo viên"}</div>
-        </div>
-        {mode === "register" && (
-          <label style={S.authLabel}>
-            Họ tên
-            <input style={S.authInput} value={name} onChange={e => setName(e.target.value)} placeholder="Nguyễn Văn A" />
-          </label>
-        )}
-        <label style={S.authLabel}>
-          Email
-          <input style={S.authInput} type="email" value={email} onChange={e => setEmail(e.target.value)} placeholder="teacher@vju.ac.vn" required />
-        </label>
-        <label style={S.authLabel}>
-          Mật khẩu
-          <input style={S.authInput} type="password" value={password} onChange={e => setPassword(e.target.value)} placeholder="Tối thiểu 6 ký tự" required />
-        </label>
-        {error && <div style={{ ...S.error, marginBottom: 12 }}>{error}</div>}
-        <button style={{ ...S.btnPrimary, width: "100%" }} disabled={loading}>
-          {loading ? "Đang xử lý..." : mode === "login" ? "Đăng nhập" : "Đăng ký"}
-        </button>
-        <button type="button" style={{ ...S.btnSecondary, width: "100%", marginTop: 10 }} onClick={() => { setMode(mode === "login" ? "register" : "login"); setError(""); }}>
-          {mode === "login" ? "Tạo tài khoản mới" : "Đã có tài khoản"}
-        </button>
-      </form>
-    </div>
-  );
-}
-
-function ExamManagementTab({ token }) {
-  const emptyForm = { name: "", subject: "", grade_level: "", question_count: 40, max_score: 10, description: "" };
-  const [exams, setExams] = useState([]);
-  const [form, setForm] = useState(emptyForm);
-  const [editingId, setEditingId] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [status, setStatus] = useState("");
-
-  const loadExams = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch(`${API}/exams`, { headers: authHeaders(token) });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không tải được danh sách kỳ thi");
-      setExams(data.exams || []);
-    } catch (err) {
-      setStatus(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
-
-  useEffect(() => {
-    loadExams();
-  }, [loadExams]);
-
-  const setField = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
-  const resetForm = () => {
-    setForm(emptyForm);
-    setEditingId("");
-  };
-
-  const saveExam = async e => {
-    e.preventDefault();
-    setStatus("Đang lưu kỳ thi...");
-    try {
-      const res = await fetch(`${API}/exams${editingId ? `/${editingId}` : ""}`, {
-        method: editingId ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders(token) },
-        body: JSON.stringify(form),
-      });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không lưu được kỳ thi");
-      setStatus(editingId ? "Đã cập nhật kỳ thi." : "Đã tạo kỳ thi mới.");
-      resetForm();
-      loadExams();
-    } catch (err) {
-      setStatus(err.message);
-    }
-  };
-
-  const editExam = exam => {
-    setEditingId(exam.id);
-    setForm({
-      name: exam.name || "",
-      subject: exam.subject || "",
-      grade_level: exam.grade_level || "",
-      question_count: exam.question_count || 40,
-      max_score: exam.max_score || 10,
-      description: exam.description || "",
-    });
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  };
-
-  const deleteExam = async exam => {
-    if (!window.confirm(`Xóa kỳ thi "${exam.name}"?`)) return;
-    setStatus("Đang xóa kỳ thi...");
-    try {
-      const res = await fetch(`${API}/exams/${exam.id}`, { method: "DELETE", headers: authHeaders(token) });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không xóa được kỳ thi");
-      setStatus("Đã xóa kỳ thi.");
-      loadExams();
-    } catch (err) {
-      setStatus(err.message);
-    }
-  };
-
-  const downloadSheet = async exam => {
-    setStatus("Đang tạo PDF mẫu phiếu...");
-    try {
-      const res = await fetch(`${API}/exams/${exam.id}/sheet.pdf`, { headers: authHeaders(token) });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || "Không tải được PDF");
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${exam.name || "phieu_thi"}_phieu_thi.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setStatus("Đã tạo PDF mẫu phiếu.");
-    } catch (err) {
-      setStatus(err.message);
-    }
-  };
-
-  return (
-    <div>
-      <form onSubmit={saveExam} style={{ ...S.section, background: "#f8faff", borderColor: "#d0e4f7" }}>
-        <h3 style={{ ...S.secTitle, color: "#1f4e79" }}>{editingId ? "Cập nhật kỳ thi" : "Tạo kỳ thi mới"}</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
-          <label style={S.formLabel}>Tên kỳ thi<input style={S.textIn} value={form.name} onChange={e => setField("name", e.target.value)} required /></label>
-          <label style={S.formLabel}>Môn học<input style={S.textIn} value={form.subject} onChange={e => setField("subject", e.target.value)} required /></label>
-          <label style={S.formLabel}>Khối lớp<input style={S.textIn} value={form.grade_level} onChange={e => setField("grade_level", e.target.value)} required /></label>
-          <label style={S.formLabel}>Số câu hỏi<input style={S.textIn} type="number" min="1" value={form.question_count} onChange={e => setField("question_count", e.target.value)} required /></label>
-          <label style={S.formLabel}>Thang điểm<input style={S.textIn} type="number" min="0.25" step="0.25" value={form.max_score} onChange={e => setField("max_score", e.target.value)} required /></label>
-        </div>
-        <label style={{ ...S.formLabel, marginTop: 12 }}>Ghi chú<textarea style={{ ...S.textIn, minHeight: 70, resize: "vertical" }} value={form.description} onChange={e => setField("description", e.target.value)} /></label>
-        <div style={S.actions}>
-          <button style={S.btnPrimary}>{editingId ? "Lưu thay đổi" : "Tạo kỳ thi"}</button>
-          {editingId && <button type="button" style={S.btnSecondary} onClick={resetForm}>Hủy sửa</button>}
-        </div>
-      </form>
-
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "18px 0 10px", gap: 10 }}>
-        <h3 style={{ margin: 0, color: "#1f2937" }}>Lịch sử kỳ thi đã chấm</h3>
-        <button style={S.btnSmall} onClick={loadExams}>Tải lại</button>
-      </div>
-      {status && <div style={{ marginBottom: 12, color: status.startsWith("Đã") ? "#276221" : "#9c0006", fontSize: 13 }}>{status}</div>}
-      {loading ? (
-        <div style={{ padding: 30, textAlign: "center", color: "#667085" }}>Đang tải...</div>
-      ) : exams.length ? (
-        <div style={{ overflowX: "auto" }}>
-          <table style={S.table}>
-            <thead><tr>{["Tên", "Môn", "Khối", "Số câu", "Thang điểm", "Cập nhật", "Thao tác"].map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>
-            <tbody>
-              {exams.map((exam, i) => (
-                <tr key={exam.id} style={i % 2 ? S.trOdd : S.trEven}>
-                  <td style={{ ...S.td, textAlign: "left", fontWeight: 700 }}>{exam.name}</td>
-                  <td style={S.td}>{exam.subject}</td>
-                  <td style={S.td}>{exam.grade_level}</td>
-                  <td style={S.td}>{exam.question_count}</td>
-                  <td style={S.td}>{exam.max_score}</td>
-                  <td style={S.td}>{exam.updated_at || exam.created_at}</td>
-                  <td style={{ ...S.td, minWidth: 220 }}>
-                    <button style={S.btnView} onClick={() => downloadSheet(exam)}>
-                      Tải PDF
-                    </button>
-                    <button style={{ ...S.btnView, marginLeft: 6 }} onClick={() => editExam(exam)}>Sửa</button>
-                    <button style={{ ...S.btnDelete, marginLeft: 6 }} onClick={() => deleteExam(exam)}>Xóa</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div style={{ padding: 30, textAlign: "center", color: "#667085", border: "1px dashed #c8d4e3", borderRadius: 10 }}>Chưa có kỳ thi nào.</div>
-      )}
-    </div>
-  );
-}
-
-function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q, user, onLogout }) {
+function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q }) {
   const [scrolled, setScrolled] = useState(false);
 
   useEffect(() => {
@@ -671,14 +402,11 @@ function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q, user, onL
   }, []);
 
   const TABS = [
-    ["exams", "🗓️ Kỳ Thi"],
     ["upload", "📁 Upload Ảnh"],
     ["key", "✏️ Đáp Án"],
     ["result", "📊 Kết Quả"],
     ["errors", "⚠️ Kiểm tra & Sửa"],
     ["ocr", "OCR/QR"],
-    ["forms", "🗂️ Mẫu Phiếu"],
-    ["ai", "🤖 Chấm bằng AI"],
     ["detect", "⚙️ Detection"],
   ];
 
@@ -763,8 +491,6 @@ function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q, user, onL
         display: "flex",
         padding: "0 32px",
         gap: 2,
-        alignItems: "center",
-        overflowX: "auto",
       }}>
         {TABS.map(([id, lb]) => {
           const isActive = tab === id;
@@ -812,16 +538,6 @@ function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q, user, onL
             </button>
           );
         })}
-        <div style={{ flex: 1 }} />
-        <div style={{ display: "flex", alignItems: "center", gap: 8, paddingLeft: 12, color: "#fff", whiteSpace: "nowrap" }}>
-          <span style={{ fontSize: 12, opacity: 0.9 }}>{user?.name || user?.email}</span>
-          <button
-            onClick={onLogout}
-            style={{ background: "rgba(255,255,255,0.14)", color: "#fff", border: "1px solid rgba(255,255,255,0.35)", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontWeight: 700, fontSize: 12 }}
-          >
-            Đăng xuất
-          </button>
-        </div>
       </nav>
     </header>
   );
@@ -829,14 +545,11 @@ function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q, user, onL
 
 function PageHero({ tab }) {
   const titles = {
-    exams: { icon: "🗓️", title: "Quản Lý Kỳ Thi", sub: "Tạo kỳ thi, tải mẫu phiếu PDF và xem lại lịch sử" },
     upload: { icon: "📁", title: "Upload Ảnh Phiếu Thi", sub: "Kéo thả hoặc chọn ảnh phiếu trắc nghiệm để bắt đầu" },
     key: { icon: "✏️", title: "Nhập Đáp Án", sub: "Điền đáp án đúng và thiết lập thang điểm" },
     result: { icon: "📊", title: "Kết Quả Chấm Điểm", sub: "Xem điểm số và thống kê chi tiết" },
     errors: { icon: "⚠️", title: "Kiểm Tra & Sửa Lỗi", sub: "Rà soát và chỉnh sửa phiếu có vấn đề" },
     ocr: { icon: "OCR", title: "OCR / QR", sub: "Đọc vùng chữ và mã QR từ phiếu đã upload" },
-    forms: { icon: "🗂️", title: "Quản Lý Mẫu Phiếu", sub: "Load, đổi tên, nhân bản hoặc xóa custom form" },
-    ai: { icon: "🤖", title: "Chấm Bằng AI", sub: "Dùng Gemini Vision để đọc bubble trong luồng riêng" },
     detect: { icon: "⚙️", title: "Cài Đặt Detection", sub: "Tinh chỉnh tham số nhận dạng bubble" },
   };
   const t = titles[tab] || titles.upload;
@@ -1227,7 +940,7 @@ function ErrorCheckTab({ result, answers, onSaveCorrections, sections = SECTIONS
   );
 }
 
-function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 1414, onClose, onSave }) {
+function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 1414, onClose, onSave, onWarped }) {
   const [step, setStep] = useState(1);
   const [points, setPoints] = useState([]);
   const [warpedImg, setWarpedImg] = useState(null);
@@ -1237,9 +950,6 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
   const [detected, setDetected] = useState({});
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [selectedPreviewAreaKey, setSelectedPreviewAreaKey] = useState("");
-  const [homographyMatrix, setHomographyMatrix] = useState(null);
-  const [previewTargetSize, setPreviewTargetSize] = useState({ w: pageW, h: pageH });
 
   const canvasRef = useRef(null);
   const anchorWrapRef = useRef(null);
@@ -1305,11 +1015,7 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
         const data = await res.json();
         if (!res.ok) throw new Error(data.detail || "Lỗi server");
         setWarpedImg(data.warped_image);
-        setHomographyMatrix(data.homography_matrix || null);
-        setPreviewTargetSize({
-          w: Number(data.target_width || pageW),
-          h: Number(data.target_height || pageH),
-        });
+        onWarped?.(data);
         setStep(2);
       } catch (e) { setError(e.message); }
       finally { setLoading(false); }
@@ -1321,34 +1027,15 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
   };
 
   const previewGrid = async (areaIdx) => {
-    const area = areas[areaIdx];
-    const areaKey = String(area?.id || area?.key || area?.label || areaIdx);
-    const payload = {
-      image: warpedImg || (await getBase64()),
-      area,
-      target_width: previewTargetSize.w,
-      target_height: previewTargetSize.h,
-      homography_matrix: homographyMatrix,
-    };
-    console.log("[calibration-preview-grid] selected area id", areaKey);
-    console.log("[calibration-preview-grid] request payload keys", Object.keys(payload));
-    console.log("[calibration-preview-grid] request area", area);
-    setSelectedPreviewAreaKey(areaKey);
-    setError("");
     setLoading(true);
     try {
+      const base64 = warpedImg || (await getBase64());
       const res = await fetch(`${API}/calibrate/preview-grid`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload)
+        body: JSON.stringify({ image: base64, area: areas[areaIdx], target_width: pageW, target_height: pageH })
       });
       const data = await res.json();
-        console.log("[calibration-preview-grid] response keys", Object.keys(data || {}));
-      if (!res.ok) {
-        const detail = typeof data.detail === "string" ? data.detail : JSON.stringify(data.detail || data);
-        throw new Error(detail || "Preview grid backend lỗi");
-      }
-      if (!data.grid_image) throw new Error("Backend không trả grid_image");
       setGridImg(data.grid_image);
     } catch (e) { setError(e.message); }
     finally { setLoading(false); }
@@ -1397,7 +1084,7 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
       <div style={{ ...S.modal, maxWidth: 900 }}>
         <div style={S.mHead}>
           <div style={S.title}>🛠️ OMR Calibration Wizard</div>
-          <button style={S.closeBtn} onClick={() => { setGridImg(null); setSelectedPreviewAreaKey(""); setHomographyMatrix(null); onClose(); }}>✕</button>
+          <button style={S.closeBtn} onClick={onClose}>✕</button>
         </div>
         <div style={S.mBody}>
           <div style={{ display: "flex", gap: 10, marginBottom: 20, justifyContent: "center" }}>
@@ -1443,24 +1130,11 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
           {step === 2 && (
             <div>
               <h3 style={S.secTitle}>Bước 2: Kiểm tra lưới bubble</h3>
-              <p style={{ fontSize: 13, color: "#666" }}>Hệ thống đã warp ảnh về chuẩn {previewTargetSize.w}x{previewTargetSize.h}. Chọn một vùng OMR để xem lưới bubble dự kiến.</p>
+              <p style={{ fontSize: 13, color: "#666" }}>Hệ thống đã warp ảnh về chuẩn {pageW}x{pageH}. Chọn một vùng OMR để xem lưới bubble dự kiến.</p>
               <div style={{ display: "flex", gap: 10, marginBottom: 14, flexWrap: "wrap" }}>
-                {areas.filter(a => a.type === "omr").map((a, i) => {
-                  const areaKey = String(a?.id || a?.key || a?.label || i);
-                  const selected = selectedPreviewAreaKey === areaKey;
-                  return (
-                    <button
-                      key={areaKey}
-                      style={{
-                        ...S.btnSmall,
-                        ...(selected ? { background: "#1f4e79", color: "#fff", borderColor: "#1f4e79" } : {}),
-                      }}
-                      onClick={() => previewGrid(areas.indexOf(a))}
-                    >
-                      👁️ Preview {a.label || a.key}
-                    </button>
-                  );
-                })}
+                {areas.filter(a => a.type === "omr").map((a, i) => (
+                  <button key={i} style={S.btnSmall} onClick={() => previewGrid(areas.indexOf(a))}>👁️ Preview {a.label || a.key}</button>
+                ))}
               </div>
               <div style={{ background: "#f9f9f9", padding: 10, borderRadius: 8, border: "1px solid #ddd", textAlign: "center", minHeight: 300 }}>
                 {loading ? "⌛ Đang tính toán..." : (
@@ -1520,7 +1194,7 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
   );
 }
 
-function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFormId = "" }) {
+function OcrTab({ result, images, onFormSaved, initialSampleFile }) {
   const [areas, setAreas] = useState([]);
   const [status, setStatus] = useState("");
   const [ocrStatus, setOcrStatus] = useState(null);
@@ -1531,7 +1205,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   const [sampleUrl, setSampleUrl] = useState("");
   const [calibratedSampleUrl, setCalibratedSampleUrl] = useState("");
   const [normalizationMode, setNormalizationMode] = useState("raw");
-  const [useCropOnMarkers, setUseCropOnMarkers] = useState(false);
   const [areasStaleAfterCalibration, setAreasStaleAfterCalibration] = useState(false);
   const [showCalibrationAreasModal, setShowCalibrationAreasModal] = useState(false);
   const [sampleFile, setSampleFile] = useState(null);
@@ -1540,8 +1213,8 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   const [dragState, setDragState] = useState(null);
   const [testResult, setTestResult] = useState(null);
   const [formName, setFormName] = useState("Mẫu phiếu mới");
-  const [activeBuilderFormId, setActiveBuilderFormId] = useState(activeCustomFormId || "");
   const [pageSize, setPageSize] = useState({ w: 1000, h: 1414 });
+  const [previewGridByAreaKey, setPreviewGridByAreaKey] = useState({});
   const stageRef = useRef(null);
   const sampleInputRef = useRef(null);
   const pageW = pageSize.w;
@@ -1552,47 +1225,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   const areaStableKey = area => String(area?.id || area?.key || "");
   const selectedIdx = areas.findIndex(area => areaStableKey(area) === selectedAreaKey);
   const selectedArea = selectedIdx >= 0 ? areas[selectedIdx] : null;
-  const draggingAreaKey = dragState?.idx >= 0 ? areaStableKey(areas[dragState.idx]) : "";
-  const buildLocalPreviewGrid = useCallback((area) => {
-    if (!area || area.type !== "omr" || !Array.isArray(area.box) || area.box.length !== 4) {
-      return { block: null, bubbles: [] };
-    }
-    const [x1, y1, x2, y2] = area.box.map(Number);
-    const boxW = Math.max(1, x2 - x1);
-    const boxH = Math.max(1, y2 - y1);
-    const labels = fieldLabelsForArea(area);
-    const values = bubbleValuesForArea(area);
-    const direction = directionForArea(area);
-    const labelCount = Math.max(1, labels.length || physicalCountForArea(area) || Number(area.physicalRows) || 1);
-    const valueCount = Math.max(1, values.length || Number(area.physicalCols) || 1);
-    const rows = direction === "vertical" ? valueCount : labelCount;
-    const cols = direction === "vertical" ? labelCount : valueCount;
-    const cellW = boxW / Math.max(1, cols);
-    const cellH = boxH / Math.max(1, rows);
-    const bw = Math.max(3, Math.min(cellW * 0.7, Number(area.bubbleDimensions?.[0]) || cellW * 0.7));
-    const bh = Math.max(3, Math.min(cellH * 0.7, Number(area.bubbleDimensions?.[1]) || cellH * 0.7));
-    const bubbles = [];
-    for (let labelIdx = 0; labelIdx < labelCount; labelIdx += 1) {
-      for (let valueIdx = 0; valueIdx < valueCount; valueIdx += 1) {
-        const row = direction === "vertical" ? valueIdx : labelIdx;
-        const col = direction === "vertical" ? labelIdx : valueIdx;
-        bubbles.push({
-          x: x1 + col * cellW + (cellW - bw) / 2,
-          y: y1 + row * cellH + (cellH - bh) / 2,
-          w: bw,
-          h: bh,
-          fieldLabel: labels[labelIdx] || `${area.labelPrefix || "q"}${labelIdx + 1}`,
-          value: values[valueIdx] || String(valueIdx + 1),
-          local: true,
-        });
-      }
-    }
-    return { block: { x: x1, y: y1, w: boxW, h: boxH }, bubbles };
-  }, []);
-  const selectedPreview = selectedArea?.type === "omr" ? buildLocalPreviewGrid(selectedArea) : null;
-  useEffect(() => {
-    if (activeCustomFormId) setActiveBuilderFormId(activeCustomFormId);
-  }, [activeCustomFormId]);
+  const selectedPreview = selectedArea ? previewGridByAreaKey[areaStableKey(selectedArea)] : null;
   const normalizeAreaGeometry = useCallback((list) => (list || []).map(area => {
     if (area?.type !== "omr") return area;
     const box = area.box || [0, 0, 0, 0];
@@ -1623,6 +1256,24 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         : (typeof area.excludeFromAnswerKey === "boolean" ? !area.excludeFromAnswerKey : preset.includeInAnswerKey),
     };
   }), []);
+  const selectedAreaPreviewSignature = useMemo(() => {
+    if (!selectedArea || selectedArea.type !== "omr") return "";
+    const area = {
+      blockName: selectedArea.blockName || selectedArea.key,
+      key: selectedArea.key,
+      fieldType: selectedArea.fieldType || "CUSTOM",
+      fieldLabels: selectedArea.fieldLabels || "",
+      origin: selectedArea.origin || selectedArea.box?.slice(0, 2) || [0, 0],
+      bubbleDimensions: selectedArea.bubbleDimensions || [19, 19],
+      bubblesGap: selectedArea.bubblesGap || 18,
+      labelsGap: selectedArea.labelsGap || 21,
+      bubbleValues: selectedArea.bubbleValues || "",
+      direction: selectedArea.direction || "horizontal",
+      emptyValue: selectedArea.emptyValue || "",
+    };
+    return JSON.stringify({ area, pageDimensions: [pageW, pageH] });
+  }, [selectedArea, pageW, pageH]);
+
   const updatePageSizeFromImage = (img) => {
     const w = img?.naturalWidth;
     const h = img?.naturalHeight;
@@ -1639,6 +1290,53 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
       .then(data => setOcrStatus(data))
       .catch(() => setOcrStatus({ paddleocr: false, message: "Không kiểm tra được OCR backend" }));
   }, [normalizeAreaGeometry]);
+
+  useEffect(() => {
+    if (!selectedAreaPreviewSignature || !selectedArea) return;
+    const areaKey = areaStableKey(selectedArea);
+    const payload = JSON.parse(selectedAreaPreviewSignature);
+    const controller = new AbortController();
+    setPreviewGridByAreaKey(prev => ({
+      ...prev,
+      [areaKey]: { ...(prev[areaKey] || {}), loading: true, error: "" },
+    }));
+    const previewUrl = `${API_BASE}/template-preview-grid`;
+    fetch(previewUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal,
+    })
+      .then(async res => {
+        const text = await res.text();
+        let data = null;
+        try {
+          data = text ? JSON.parse(text) : {};
+        } catch {
+          data = { detail: text || res.statusText };
+        }
+        if (!res.ok) {
+          const detail = data.detail;
+          const message = detail?.message || detail?.errors?.join?.("; ") || detail || data.message || text || res.statusText;
+          throw new Error(`Preview API lỗi ${res.status} tại ${previewUrl}: ${message}`);
+        }
+        return data;
+      })
+      .then(data => {
+        setPreviewGridByAreaKey(prev => ({
+          ...prev,
+          [areaKey]: { ...data, loading: false, error: "" },
+        }));
+      })
+      .catch(err => {
+        if (err.name === "AbortError") return;
+        setPreviewGridByAreaKey(prev => ({
+          ...prev,
+          [areaKey]: { loading: false, error: err.message, warnings: [], bubbles: [] },
+        }));
+      });
+    return () => controller.abort();
+  }, [selectedAreaPreviewSignature, selectedArea]);
 
   const applyMarkerNormalizationPreview = useCallback(async (imageData) => {
     if (!imageData) return false;
@@ -1854,6 +1552,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         if (i !== dragState.idx) return area;
         const patch = { ...area, box: nextBox };
         if (area.type === "omr") {
+          if (area.autoFit !== false) return syncPhysicalGrid(patch);
           if (!area.originEdited) patch.origin = [nextBox[0], nextBox[1]];
         }
         return patch;
@@ -1879,26 +1578,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
 
   const onStageMouseUp = e => {
     if (dragState) {
-      const p = pointFromEvent(e);
-      const dx = p ? p.x - dragState.start.x : 0;
-      const dy = p ? p.y - dragState.start.y : 0;
-      const finalBox = dragState.mode === "move"
-        ? clampBox([
-          dragState.box[0] + dx,
-          dragState.box[1] + dy,
-          dragState.box[2] + dx,
-          dragState.box[3] + dy,
-        ])
-        : (p ? resizeBox(dragState.box, dragState.handle, p) : dragState.box);
-      setAreas(prev => prev.map((area, i) => {
-        if (i !== dragState.idx) return area;
-        const next = { ...area, box: finalBox };
-        if (area.type === "omr") {
-          if (!area.originEdited) next.origin = [finalBox[0], finalBox[1]];
-          return area.autoFit !== false ? syncPhysicalGrid(next, { fieldLabelsManual: false }) : next;
-        }
-        return next;
-      }));
       setDragState(null);
       return;
     }
@@ -1966,8 +1645,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
       images.forEach(img => fd.append("images", img));
     }
     fd.append("areas", JSON.stringify(nextAreas));
-    fd.append("page_width", String(pageW));
-    fd.append("page_height", String(pageH));
     const res = await fetch(`${API}/ocr-extract`, { method: "POST", body: fd });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Không đọc được OCR/QR");
@@ -2031,7 +1708,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
       if (ox === undefined || oy === undefined || Number(ox) < 0 || Number(oy) < 0) errors.push(`${blockName || a.label || a.key}: origin không hợp lệ`);
       if (Number(bw) <= 0 || Number(bh) <= 0) errors.push(`${blockName || a.label || a.key}: bubbleDimensions phải > 0`);
       if (Number(a.bubblesGap || 0) <= 0 || Number(a.labelsGap || 0) <= 0) errors.push(`${blockName || a.label || a.key}: gaps phải > 0`);
-      const preview = buildLocalPreviewGrid(a);
+      const preview = previewGridByAreaKey[areaStableKey(a)];
       const outside = (preview?.bubbles || []).filter(bubble => bubbleOutsideBox(bubble, a.box));
       if (a.autoFit !== false && outside.length) {
         const first = outside[0];
@@ -2070,10 +1747,8 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           target_height: pageH,
           normalized: normalizationMode === "marker" || normalizationMode === "manual",
           calibrated: normalizationMode === "marker" || normalizationMode === "manual",
-          useCropOnMarkers,
-          use_crop_on_markers: useCropOnMarkers,
-          use_markers: useCropOnMarkers,
-          marker_type: useCropOnMarkers ? "square" : "",
+          use_markers: normalizationMode !== "manual",
+          marker_type: normalizationMode !== "manual" ? "square" : "",
           normalization_mode: normalizationMode === "manual" ? "manual" : "marker",
         }),
       });
@@ -2083,49 +1758,12 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         if (detail?.errors) throw new Error(`${detail.message || "Template OMR không hợp lệ"}:\n${detail.errors.join("\n")}`);
         throw new Error(typeof detail === "string" ? detail : "Không tạo được template OMR");
       }
-      setActiveBuilderFormId(data.form_id || formId);
       setStatus(`Đã lưu form "${data.form_name}" với ${Object.keys(data.template?.fieldBlocks || {}).length} vùng. Quay lại Upload để chọn mẫu này.`);
       onFormSaved?.(data);
     } catch (e) {
       setStatus(e.message);
     }
   };
-
-  const loadCustomFormIntoBuilder = async (id) => {
-    if (!id) return null;
-    setStatus("Đang tải mẫu phiếu...");
-    try {
-      const res = await fetch(`${API}/custom-forms/${id}`);
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || `Không tải được mẫu ${id}`);
-      const loadedAreas = normalizeAreaGeometry(data.areas || []);
-      const meta = data.meta || {};
-      setAreas(loadedAreas);
-      setSelectedAreaKey(loadedAreas[0] ? areaStableKey(loadedAreas[0]) : "");
-      setFormName(data.name || meta.name || id);
-      setActiveBuilderFormId(data.id || id);
-      setAreasStaleAfterCalibration(false);
-      setUseCropOnMarkers(Boolean(meta.useCropOnMarkers || meta.use_crop_on_markers || meta.use_markers));
-      if (meta.target_width && meta.target_height) {
-        setPageSize({ w: Number(meta.target_width), h: Number(meta.target_height) });
-      } else if (Array.isArray(data.template?.pageDimensions) && data.template.pageDimensions.length >= 2) {
-        setPageSize({ w: Number(data.template.pageDimensions[0]), h: Number(data.template.pageDimensions[1]) });
-      }
-      if (data.calibration?.anchor_points) setNormalizationMode("manual");
-      setStatus(`Đã load mẫu "${data.name || meta.name || id}" với ${loadedAreas.length} vùng.`);
-      return data;
-    } catch (e) {
-      setStatus(e.message);
-      return null;
-    }
-  };
-
-  useEffect(() => {
-    if (!activeCustomFormId || activeCustomFormId === activeBuilderFormId) return;
-    loadCustomFormIntoBuilder(activeCustomFormId);
-    // Load is intentionally keyed by the parent-selected form id only.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeCustomFormId]);
 
   const saveAreas = async () => {
     setStatus("Đang lưu vùng và đọc OCR/QR...");
@@ -2198,7 +1836,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
       fd.append("area", JSON.stringify(area));
       fd.append("page_width", String(pageW));
       fd.append("page_height", String(pageH));
-      fd.append("fast", "true");
       const res = await fetch(`${API}/ocr-test`, { method: "POST", body: fd });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Test OCR lỗi");
@@ -2239,10 +1876,9 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     return row[key] || "";
   };
 
-	  return (
-	    <div>
-	      <style>{`@keyframes spin { to { transform: rotate(360deg); } }`}</style>
-	      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
+  return (
+    <div>
+      <div style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 }}>
         <div style={S.statCard}>
           <div style={S.statLabel}>OCR engines</div>
           <div style={S.statVal}>{ocrStatus?.easyocr || ocrStatus?.paddleocr ? "OK" : "—"}</div>
@@ -2288,25 +1924,24 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
             ) : (
               <div style={{ padding: 50, textAlign: "center", color: "#999" }}>Chọn ảnh mẫu hoặc upload ảnh ở tab Upload.</div>
             )}
-	            {areas.map((area, idx) => {
-	              const [x1, y1, x2, y2] = area.box || [0, 0, 0, 0];
-	              const color = areaColor(area.type || "ocr");
-	              const isSelected = areaStableKey(area) === selectedAreaKey;
-	              const isDraggingArea = dragState?.idx === idx;
-	              return (
-	                <button key={`${area.key}-${idx}`} data-area="true"
-	                  style={{
-	                    ...S.areaBox,
+            {areas.map((area, idx) => {
+              const [x1, y1, x2, y2] = area.box || [0, 0, 0, 0];
+              const color = areaColor(area.type || "ocr");
+              const isSelected = areaStableKey(area) === selectedAreaKey;
+              return (
+                <button key={`${area.key}-${idx}`} data-area="true"
+                  style={{
+                    ...S.areaBox,
                     left: `${(x1 / pageW) * 100}%`,
                     top: `${(y1 / pageH) * 100}%`,
-	                    width: `${((x2 - x1) / pageW) * 100}%`,
-	                    height: `${((y2 - y1) / pageH) * 100}%`,
-	                    borderColor: color,
-	                    borderStyle: isDraggingArea || area.type === "omr" || areasStaleAfterCalibration ? "dashed" : "solid",
-	                    background: isDraggingArea ? "transparent" : (isSelected ? `${color}33` : `${color}1f`),
-	                    opacity: areasStaleAfterCalibration ? 0.45 : 1,
-	                    pointerEvents: "auto",
-	                  }}
+                    width: `${((x2 - x1) / pageW) * 100}%`,
+                    height: `${((y2 - y1) / pageH) * 100}%`,
+                    borderColor: color,
+                    borderStyle: area.type === "omr" || areasStaleAfterCalibration ? "dashed" : "solid",
+                    background: isSelected ? `${color}33` : `${color}1f`,
+                    opacity: areasStaleAfterCalibration ? 0.45 : 1,
+                    pointerEvents: "auto",
+                  }}
                   onMouseDown={e => startAreaDrag(e, idx, "move")}
                   onClick={e => {
                     e.stopPropagation();
@@ -2338,63 +1973,59 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                 </button>
               );
             })}
-		            {!showWizard && areas.filter(area => area.type === "omr").flatMap((area, areaIdx) => {
-	              const areaKey = areaStableKey(area);
-	              if (draggingAreaKey && areaKey === draggingAreaKey) return [];
-	              const activePreview = buildLocalPreviewGrid(area);
-	              if (!activePreview?.bubbles?.length) return [];
-	              const isSelectedPreview = areaKey === selectedAreaKey;
-	              const [boxX1, boxY1, boxX2, boxY2] = area.box || [0, 0, 0, 0];
-	              const boxW = Math.max(1, boxX2 - boxX1);
-	              const boxH = Math.max(1, boxY2 - boxY1);
-	              const block = activePreview.block;
-	              const children = [];
-	              if (block) {
-	                children.push(
+            {areas.filter(area => area.type === "omr").flatMap((area, areaIdx) => {
+              const areaKey = areaStableKey(area);
+              const preview = previewGridByAreaKey[areaKey];
+              if (!preview?.bubbles?.length) return [];
+              const isSelectedPreview = areaKey === selectedAreaKey;
+              const block = preview.block;
+              const items = [];
+              if (block) {
+                items.push(
                   <span
                     key={`preview-block-${areaKey}-${areaIdx}`}
                     style={{
                       position: "absolute",
-                      left: `${((block.x - boxX1) / boxW) * 100}%`,
-                      top: `${((block.y - boxY1) / boxH) * 100}%`,
-                      width: `${(block.w / boxW) * 100}%`,
-                      height: `${(block.h / boxH) * 100}%`,
+                      left: `${(block.x / pageW) * 100}%`,
+                      top: `${(block.y / pageH) * 100}%`,
+                      width: `${(block.w / pageW) * 100}%`,
+                      height: `${(block.h / pageH) * 100}%`,
                       border: `2px solid ${isSelectedPreview ? "#1b5e20" : "#558b2f"}`,
                       boxSizing: "border-box",
                       pointerEvents: "none",
                       zIndex: 3,
                     }}
-	                  />
-	                );
-	              }
-	              activePreview.bubbles.filter(bubble => previewBubbleVisibleForArea(area, bubble)).forEach((bubble, bubbleIdx) => {
-	                const showText = bubble.w >= 16 && bubble.h >= 14;
-	                const isOutsideBox = bubbleOutsideBox(bubble, area.box);
-	                const warnColor = area.autoFit === false ? "#f9a825" : "#d32f2f";
-	                if (isOutsideBox && area.autoFit !== false) {
-	                  console.warn("[omr-preview] bubble outside box while autoFit=true", {
-	                    areaKey,
-	                    fieldLabel: bubble.fieldLabel,
+                  />
+                );
+              }
+              preview.bubbles.forEach((bubble, bubbleIdx) => {
+                const showText = bubble.w >= 16 && bubble.h >= 14;
+                const isOutsideBox = bubbleOutsideBox(bubble, area.box);
+                const warnColor = area.autoFit === false ? "#f9a825" : "#d32f2f";
+                if (isOutsideBox && area.autoFit !== false) {
+                  console.warn("[omr-preview] bubble outside box while autoFit=true", {
+                    areaKey,
+                    fieldLabel: bubble.fieldLabel,
                     value: bubble.value,
                     bubble,
                     box: area.box,
                   });
                 }
-                children.push(
+                items.push(
                   <span
                     key={`preview-bubble-${areaKey}-${bubbleIdx}`}
                     title={`${bubble.fieldLabel}:${bubble.value}`}
                     style={{
                       position: "absolute",
-                      left: `${((bubble.x - boxX1) / boxW) * 100}%`,
-                      top: `${((bubble.y - boxY1) / boxH) * 100}%`,
-                      width: `${(bubble.w / boxW) * 100}%`,
-	                      height: `${(bubble.h / boxH) * 100}%`,
-	                      border: `1.5px solid ${isOutsideBox ? warnColor : (isSelectedPreview ? "#00a152" : "#2e7d32")}`,
-	                      background: isOutsideBox
-	                        ? (area.autoFit === false ? "rgba(249, 168, 37, 0.22)" : "rgba(211, 47, 47, 0.18)")
-	                        : (isSelectedPreview ? "rgba(0, 200, 83, 0.18)" : "rgba(46, 125, 50, 0.10)"),
-	                      color: isOutsideBox ? warnColor : "#0b4f22",
+                      left: `${(bubble.x / pageW) * 100}%`,
+                      top: `${(bubble.y / pageH) * 100}%`,
+                      width: `${(bubble.w / pageW) * 100}%`,
+                      height: `${(bubble.h / pageH) * 100}%`,
+                      border: `1.5px solid ${isOutsideBox ? warnColor : (isSelectedPreview ? "#00a152" : "#2e7d32")}`,
+                      background: isOutsideBox
+                        ? (area.autoFit === false ? "rgba(249, 168, 37, 0.22)" : "rgba(211, 47, 47, 0.18)")
+                        : (isSelectedPreview ? "rgba(0, 200, 83, 0.18)" : "rgba(46, 125, 50, 0.10)"),
+                      color: isOutsideBox ? warnColor : "#0b4f22",
                       fontSize: 9,
                       lineHeight: 1,
                       display: "flex",
@@ -2405,8 +2036,8 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                       zIndex: 4,
                       overflow: "hidden",
                     }}>
-	                    {showText ? bubble.value : ""}
-	                    <span style={{
+                    {showText ? bubble.value : ""}
+                    <span style={{
                       position: "absolute",
                       left: "50%",
                       top: "50%",
@@ -2415,28 +2046,12 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                       marginLeft: -1.5,
                       marginTop: -1.5,
                       borderRadius: "50%",
-	                      background: "#00a152",
-	                    }} />
-	                  </span>
-	                );
-	              });
-	              return [
-	                <span
-                  key={`preview-clip-${areaKey}-${areaIdx}`}
-                  style={{
-                    position: "absolute",
-                    left: `${(boxX1 / pageW) * 100}%`,
-                    top: `${(boxY1 / pageH) * 100}%`,
-                    width: `${(boxW / pageW) * 100}%`,
-                    height: `${(boxH / pageH) * 100}%`,
-                    overflow: "hidden",
-                    pointerEvents: "none",
-                    zIndex: 4,
-                  }}
-                >
-                  {children}
-                </span>
-              ];
+                      background: "#00a152",
+                    }} />
+                  </span>
+                );
+              });
+              return items;
             })}
             {draftBox && (
               <div style={{
@@ -2468,19 +2083,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           )}
           <label style={S.smallLabel}>Tên form/mẫu phiếu khác</label>
           <input style={S.textIn} value={formName} onChange={e => setFormName(e.target.value)} placeholder="VD: Phiếu thi tuyển sinh 2026" />
-          <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 10, fontSize: 12, color: "#1f4e79", lineHeight: 1.35 }}>
-            <input
-              type="checkbox"
-              checked={useCropOnMarkers}
-              onChange={e => setUseCropOnMarkers(e.target.checked)}
-              style={{ marginTop: 2 }}
-            />
-            <span>
-              <b>Dùng marker CropOnMarkers khi chấm</b>
-              <br />
-              Tắt mặc định cho form đã vẽ trên ảnh normalized/warped. Chỉ bật nếu phiếu raw cần core detect marker lại khi chấm.
-            </span>
-          </label>
           <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
             <button style={S.btnSmall} onClick={addArea}>+ Thêm vùng</button>
             <button style={{ ...S.btnSecondary, ...(canUseAreas ? {} : S.btnDisabled) }} onClick={testSelectedArea} disabled={!canUseAreas}>Test vùng</button>
@@ -2574,27 +2176,15 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                     value={selectedArea.physicalRows || 1}
                     onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { physicalRows: Number(e.target.value), fieldLabelsManual: false }))}
                   />
-                  {isIntArea(selectedArea) && Number(selectedArea.physicalRows || 10) > 10 && (
-                    <div style={{ color: "#8a5a00", fontSize: 10, marginTop: 3 }}>QTYPE_INT chỉ có 10 values (0-9).</div>
-                  )}
-                  {isIntArea(selectedArea) && Number(selectedArea.physicalRows || 10) < 10 && (
-                    <div style={{ color: "#8a5a00", fontSize: 10, marginTop: 3 }}>Preview đang hiển thị rút gọn cho QTYPE_INT.</div>
-                  )}
                 </div>
                 <div>
                   <label style={S.smallLabel}>Số cột vật lý</label>
                   <input
                     type="number"
                     style={S.textIn}
-                    value={fixedPhysicalColsForArea(selectedArea) || selectedArea.physicalCols || 1}
-                    disabled={Boolean(fixedPhysicalColsForArea(selectedArea))}
+                    value={selectedArea.physicalCols || 1}
                     onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { physicalCols: Number(e.target.value), fieldLabelsManual: false }))}
                   />
-                  {fixedPhysicalColsForArea(selectedArea) && (
-                    <div style={{ color: "#1f4e79", fontSize: 10, marginTop: 3 }}>
-                      Preset này khóa số cột = {fixedPhysicalColsForArea(selectedArea)}.
-                    </div>
-                  )}
                 </div>
               </div>
               <label style={S.smallLabel}>Field labels</label>
@@ -2683,26 +2273,19 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                     : "Auto-fit đang bật nhưng grid vẫn vượt box. Không thể lưu template cho tới khi chỉnh lại box hoặc physical grid."}
                 </div>
               )}
-              {selectedArea?.bubbleDimensions && (Number(selectedArea.bubbleDimensions[0]) < 4 || Number(selectedArea.bubbleDimensions[1]) < 4) && (
-                <div style={{
-                  marginTop: 8,
-                  padding: 8,
-                  background: "#fff8e1",
-                  border: "1px solid #f9a825",
-                  borderRadius: 6,
-                  color: "#7a4f00",
-                  fontSize: 11,
-                  lineHeight: 1.4,
-                }}>
-                  Grid density quá cao cho box hiện tại.
-                </div>
-              )}
               <div style={{ marginTop: 8, padding: 8, background: "#f0f7ff", border: "1px solid #bbdefb", borderRadius: 6, fontSize: 11 }}>
-                {selectedPreview?.block ? (
+                {selectedPreview?.loading ? (
+                  <div>Đang tạo preview grid từ core...</div>
+                ) : selectedPreview?.error ? (
+                  <div style={{ color: "#9c0006", whiteSpace: "pre-wrap" }}>{selectedPreview.error}</div>
+                ) : selectedPreview?.block ? (
                   <>
-                    <div><b>Local block:</b> {Math.round(selectedPreview.block.x)},{Math.round(selectedPreview.block.y)},{Math.round(selectedPreview.block.w)}×{Math.round(selectedPreview.block.h)}</div>
-                    <div><b>Bubble rectangles:</b> {selectedPreview.bubbles?.length || 0}</div>
-                    <div style={{ color: "#1f4e79", fontWeight: 700, marginTop: 4 }}>Preview rectangle được tính local bằng JS, không gọi backend.</div>
+                    <div><b>Core block:</b> {selectedPreview.block.x},{selectedPreview.block.y},{selectedPreview.block.w}×{selectedPreview.block.h}</div>
+                    <div><b>Detect rectangles:</b> {selectedPreview.bubbles?.length || 0}</div>
+                    <div style={{ color: "#1f4e79", fontWeight: 700, marginTop: 4 }}>Preview rectangle đang lấy từ Template/FieldBlock/Bubble của core.</div>
+                    {(selectedPreview.warnings || []).map((warning, idx) => (
+                      <div key={`preview-warning-${idx}`} style={{ color: "#8a5a00", marginTop: 4 }}>⚠ {warning}</div>
+                    ))}
                   </>
                 ) : (
                   <div>Chưa có preview grid.</div>
@@ -2823,6 +2406,24 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           pageW={pageW}
           pageH={pageH}
           onClose={() => setShowWizard(false)}
+          onWarped={(warpData) => {
+            const warpedImage = typeof warpData === "string" ? warpData : warpData?.warped_image;
+            if (!warpedImage) return;
+            const targetWidth = Number(warpData?.target_width || 1000);
+            const targetHeight = Number(warpData?.target_height || 1414);
+            setPageSize({ w: targetWidth, h: targetHeight });
+            setCalibratedSampleUrl(`data:image/jpeg;base64,${warpedImage}`);
+            setNormalizationMode("manual");
+            setTestResult(null);
+            if (areas.length) {
+              setAreasStaleAfterCalibration(true);
+              setShowCalibrationAreasModal(true);
+              setStatus(`Ảnh đã được căn chỉnh về ${targetWidth}x${targetHeight}. Các vùng cũ có thể không còn khớp; hãy chỉnh lại hoặc vẽ thêm vùng trên ảnh đã căn chỉnh.`);
+            } else {
+              setAreasStaleAfterCalibration(false);
+              setStatus(`Đã căn chỉnh ảnh về ${targetWidth}x${targetHeight}. Hãy vẽ vùng trên ảnh đã căn chỉnh.`);
+            }
+          }}
           onSave={(data) => {
             setStatus(`✅ Đã lưu calibration anchors cho form "${data.form_id || formId}".\nSau khi calibration, hãy vẽ/lưu lại các vùng OMR trên ảnh đã căn chỉnh.`);
           }}
@@ -2869,255 +2470,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           </div>
         </div>
       )}
-    </div>
-  );
-}
-
-function FormTemplatePreview({ form, template, areas, loading, error }) {
-  const pageDims = Array.isArray(template?.pageDimensions) && template.pageDimensions.length >= 2
-    ? template.pageDimensions
-    : [Number(form?.target_width) || 1000, Number(form?.target_height) || 1414];
-  const pageW = Math.max(1, Number(pageDims[0]) || 1000);
-  const pageH = Math.max(1, Number(pageDims[1]) || 1414);
-  const previewAreas = Array.isArray(areas) ? areas : [];
-  const previewAreaColor = type => ({
-    ocr: "#9c27b0",
-    qr: "#1976d2",
-    open_question: "#ff9800",
-    omr: "#2e7d32",
-  }[type] || "#1976d2");
-  const bubblesForArea = (area) => {
-    if (area?.type !== "omr" || !Array.isArray(area.box) || area.box.length !== 4) return [];
-    const [x1, y1, x2, y2] = area.box.map(Number);
-    const boxW = Math.max(1, x2 - x1);
-    const boxH = Math.max(1, y2 - y1);
-    const labels = fieldLabelsForArea(area);
-    const values = bubbleValuesForArea(area);
-    const direction = directionForArea(area);
-    const labelCount = Math.max(1, labels.length || physicalCountForArea(area));
-    const valueCount = Math.max(1, values.length || Number(area.physicalRows) || Number(area.physicalCols) || 1);
-    const rows = direction === "vertical" ? valueCount : labelCount;
-    const cols = direction === "vertical" ? labelCount : valueCount;
-    const cellW = boxW / Math.max(1, cols);
-    const cellH = boxH / Math.max(1, rows);
-    const bw = Math.max(2, Math.min(cellW * 0.65, Number(area.bubbleDimensions?.[0]) || cellW * 0.65));
-    const bh = Math.max(2, Math.min(cellH * 0.65, Number(area.bubbleDimensions?.[1]) || cellH * 0.65));
-    const out = [];
-    for (let labelIdx = 0; labelIdx < labelCount; labelIdx += 1) {
-      for (let valueIdx = 0; valueIdx < valueCount; valueIdx += 1) {
-        const row = direction === "vertical" ? valueIdx : labelIdx;
-        const col = direction === "vertical" ? labelIdx : valueIdx;
-        out.push({
-          x: x1 + col * cellW + (cellW - bw) / 2,
-          y: y1 + row * cellH + (cellH - bh) / 2,
-          w: bw,
-          h: bh,
-          value: values[valueIdx] || "",
-        });
-      }
-    }
-    return out.filter(bubble => previewBubbleVisibleForArea(area, bubble));
-  };
-
-  return (
-    <div style={{ ...S.panel, marginTop: 16 }}>
-      <h3 style={S.secTitle}>Preview mẫu đang load</h3>
-      {!form ? (
-        <div style={{ color: "#667085", fontSize: 13 }}>Bấm Load một mẫu phiếu để xem preview template ở đây.</div>
-      ) : loading ? (
-        <div style={{ color: "#667085", fontSize: 13 }}>Đang tải preview mẫu...</div>
-      ) : error ? (
-        <div style={{ color: "#9c0006", fontSize: 13 }}>{error}</div>
-      ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "minmax(260px, 420px) minmax(240px, 1fr)", gap: 16, alignItems: "start" }}>
-          <div style={{
-            position: "relative",
-            width: "100%",
-            aspectRatio: `${pageW} / ${pageH}`,
-            background: "#fff",
-            border: "1px solid #d8e1ec",
-            boxShadow: "0 2px 12px rgba(16, 24, 40, 0.08)",
-            overflow: "hidden",
-          }}>
-            {previewAreas.map((area, idx) => {
-              const [x1, y1, x2, y2] = (area.box || [0, 0, 0, 0]).map(Number);
-              const color = previewAreaColor(area.type || "ocr");
-              const boxStyle = {
-                position: "absolute",
-                left: `${(x1 / pageW) * 100}%`,
-                top: `${(y1 / pageH) * 100}%`,
-                width: `${((x2 - x1) / pageW) * 100}%`,
-                height: `${((y2 - y1) / pageH) * 100}%`,
-                border: `1.5px solid ${color}`,
-                background: `${color}14`,
-                boxSizing: "border-box",
-              };
-              return (
-                <div key={`${area.key || idx}-preview`} style={boxStyle} title={area.label || area.key}>
-                  <div style={{ position: "absolute", left: 3, top: 2, fontSize: 9, color, fontWeight: 800, background: "rgba(255,255,255,0.8)" }}>
-                    {area.label || area.key}
-                  </div>
-                  {bubblesForArea(area).map((bubble, bubbleIdx) => (
-                    <span key={bubbleIdx} style={{
-                      position: "absolute",
-                      left: `${((bubble.x - x1) / Math.max(1, x2 - x1)) * 100}%`,
-                      top: `${((bubble.y - y1) / Math.max(1, y2 - y1)) * 100}%`,
-                      width: `${(bubble.w / Math.max(1, x2 - x1)) * 100}%`,
-                      height: `${(bubble.h / Math.max(1, y2 - y1)) * 100}%`,
-                      border: `1px solid ${color}`,
-                      borderRadius: "50%",
-                      background: "rgba(255,255,255,0.4)",
-                      boxSizing: "border-box",
-                    }} />
-                  ))}
-                </div>
-              );
-            })}
-          </div>
-          <div style={{ fontSize: 13, color: "#344054", lineHeight: 1.7 }}>
-            <div><b>{form.name || form.id}</b></div>
-            <div>ID: {form.id}</div>
-            <div>Kích thước template: {pageW} x {pageH}</div>
-            <div>Số vùng: {previewAreas.length}</div>
-            <div>Calibration: {form.has_calibration ? "Đã calibration" : "No calibration"}</div>
-            {form.updated_at && <div>Cập nhật: {form.updated_at}</div>}
-            <div style={{ marginTop: 8, color: "#667085" }}>
-              Preview này vẽ từ template/areas đã lưu. Custom form hiện chưa lưu ảnh mẫu gốc.
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function FormsManagementTab({ customForms, activeCustomFormId, activeFormTemplate, activeFormAreas, activeFormLoading, activeFormError, onRefresh, onLoadForm, onEditForm, onClearActiveForm }) {
-  const [status, setStatus] = useState("");
-  const [editingFormId, setEditingFormId] = useState("");
-  const [editingFormName, setEditingFormName] = useState("");
-  const activeForm = customForms.find(form => form.id === activeCustomFormId);
-
-  const saveRename = async (id, name) => {
-    const nextName = String(name || "").trim();
-    if (!id || !nextName) {
-      setEditingFormId("");
-      setEditingFormName("");
-      return;
-    }
-    setStatus("Đang đổi tên mẫu phiếu...");
-    try {
-      const res = await fetch(`${API}/custom-forms/${id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: nextName }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Không đổi tên được mẫu phiếu");
-      setEditingFormId("");
-      setEditingFormName("");
-      onRefresh?.();
-      setStatus(`Đã đổi tên mẫu thành "${nextName}".`);
-    } catch (e) {
-      setStatus(e.message);
-    }
-  };
-
-  const duplicateForm = async (id) => {
-    if (!id) return;
-    setStatus("Đang nhân bản mẫu phiếu...");
-    try {
-      const res = await fetch(`${API}/custom-forms/${id}/duplicate`, { method: "POST" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Không nhân bản được mẫu phiếu");
-      onRefresh?.();
-      onLoadForm?.(data.form_id || data.id);
-      setStatus("Đã nhân bản mẫu phiếu.");
-    } catch (e) {
-      setStatus(e.message);
-    }
-  };
-
-  const deleteForm = async (id) => {
-    if (!id) return;
-    const form = customForms.find(item => item.id === id);
-    if (!window.confirm(`Xóa mẫu "${form?.name || id}"? Hành động này không thể hoàn tác.`)) return;
-    setStatus("Đang xóa mẫu phiếu...");
-    try {
-      const res = await fetch(`${API}/custom-forms/${id}`, { method: "DELETE" });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || "Không xóa được mẫu phiếu");
-      if (activeCustomFormId === id) onClearActiveForm?.();
-      onRefresh?.();
-      setStatus(`Đã xóa mẫu "${form?.name || id}".`);
-    } catch (e) {
-      setStatus(e.message);
-    }
-  };
-
-  return (
-    <div style={S.panel}>
-      <h3 style={S.secTitle}>Quản lý mẫu phiếu</h3>
-      {!customForms.length ? (
-        <div style={{ padding: 14, background: "#fff8e1", border: "1px solid #f0c36d", borderRadius: 8, color: "#6d4c00", fontSize: 13 }}>
-          Chưa có mẫu phiếu đã lưu. Vào OCR/QR, kéo vùng OMR và bấm Áp dụng OMR template để tạo mẫu.
-        </div>
-      ) : (
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
-          {customForms.map(form => {
-            const isActive = form.id === activeCustomFormId;
-            const isEditing = editingFormId === form.id;
-            return (
-              <div key={form.id} style={{
-                padding: 12,
-                border: `2px solid ${isActive ? "#2e7d32" : "#d8e1ec"}`,
-                borderRadius: 8,
-                background: isActive ? "#f0fff4" : "#fff",
-              }}>
-                {isEditing ? (
-                  <input
-                    style={{ ...S.textIn, marginTop: 0 }}
-                    value={editingFormName}
-                    autoFocus
-                    onChange={e => setEditingFormName(e.target.value)}
-                    onKeyDown={e => {
-                      if (e.key === "Enter") saveRename(form.id, editingFormName);
-                      if (e.key === "Escape") {
-                        setEditingFormId("");
-                        setEditingFormName("");
-                      }
-                    }}
-                    onBlur={() => saveRename(form.id, editingFormName)}
-                  />
-                ) : (
-                  <div style={{ fontWeight: 800, color: "#1f2937", fontSize: 18 }}>{form.name || form.id}</div>
-                )}
-                <div style={{ fontSize: 12, color: "#667085", marginTop: 6, lineHeight: 1.5 }}>
-                  <div>{form.area_count || 0} vùng · {form.has_calibration ? "Đã calibration" : "No calibration"}</div>
-                  {form.updated_at && <div>Cập nhật: {form.updated_at}</div>}
-                </div>
-                <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 12 }}>
-                  <button style={S.btnSmall} onClick={() => onLoadForm?.(form.id)}>Load</button>
-                  <button style={S.btnSmall} onClick={() => onEditForm?.(form.id)}>Sửa</button>
-                  <button style={S.btnSmall} onClick={() => {
-                    setEditingFormId(form.id);
-                    setEditingFormName(form.name || form.id);
-                  }}>Đổi tên</button>
-                  <button style={S.btnSmall} onClick={() => duplicateForm(form.id)}>Nhân bản</button>
-                  <button style={S.btnDanger} onClick={() => deleteForm(form.id)}>Xóa</button>
-                </div>
-              </div>
-            );
-          })}
-        </div>
-      )}
-      <FormTemplatePreview
-        form={activeForm}
-        template={activeFormTemplate}
-        areas={activeFormAreas}
-        loading={activeFormLoading}
-        error={activeFormError}
-      />
-      {status && <div style={{ marginTop: 12, fontSize: 12, color: status.includes("Đã") ? "#276221" : "#9c0006" }}>{status}</div>}
     </div>
   );
 }
@@ -3242,13 +2594,6 @@ function DetectionSettingsTab() {
 }
 
 export default function App() {
-  const [auth, setAuth] = useState(() => {
-    try {
-      return JSON.parse(localStorage.getItem("vju_auth") || "null");
-    } catch {
-      return null;
-    }
-  });
   const [images, setImages] = useState([]);
   const [answers, setAnswers] = useState({});
   const [scoring, setScoring] = useState({ correct: 1.0, wrong: -0.25, unanswered: 0.0 });
@@ -3263,35 +2608,10 @@ export default function App() {
   const [customFormId, setCustomFormId] = useState("default");
   const [customTemplate, setCustomTemplate] = useState(null);
   const [customTemplateAreas, setCustomTemplateAreas] = useState([]);
-  const [customAnswerFields, setCustomAnswerFields] = useState([]);
   const [customTemplateLoading, setCustomTemplateLoading] = useState(false);
   const [customTemplateError, setCustomTemplateError] = useState("");
   const [builderSampleFile, setBuilderSampleFile] = useState(null);
   const importRef = useRef();
-
-  const handleAuth = data => {
-    const nextAuth = {
-      accessToken: data.access_token,
-      refreshToken: data.refresh_token,
-      user: data.user,
-    };
-    localStorage.setItem("vju_auth", JSON.stringify(nextAuth));
-    setAuth(nextAuth);
-    setTab("exams");
-  };
-
-  const logout = async () => {
-    const refreshToken = auth?.refreshToken;
-    localStorage.removeItem("vju_auth");
-    setAuth(null);
-    if (refreshToken) {
-      fetch(`${API}/auth/logout`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh_token: refreshToken }),
-      }).catch(() => {});
-    }
-  };
 
   const loadCustomForms = useCallback(() => {
     fetch(`${API}/custom-forms`)
@@ -3312,7 +2632,6 @@ export default function App() {
     if (!formId || formId === "default") {
       setCustomTemplate(null);
       setCustomTemplateAreas([]);
-      setCustomAnswerFields([]);
       return;
     }
     setCustomTemplateLoading(true);
@@ -3325,14 +2644,12 @@ export default function App() {
       .then(data => {
         setCustomTemplate(data.template || null);
         setCustomTemplateAreas(data.areas || []);
-        setCustomAnswerFields(data.answerFields || data.answer_fields || []);
         setCustomTemplateError("");
       })
       .catch((err) => {
         console.error("[fetchCustomTemplate]", err);
         setCustomTemplate(null);
         setCustomTemplateAreas([]);
-        setCustomAnswerFields([]);
         setCustomTemplateError(err.message || "Không tải được template");
       })
       .finally(() => setCustomTemplateLoading(false));
@@ -3345,13 +2662,9 @@ export default function App() {
 
   const { customAnswerSections, customQuestionOptions } = useMemo(() => {
     if (templateMode !== "custom") return { customAnswerSections: {}, customQuestionOptions: {} };
-    if (customAnswerFields.length) {
-      const { sections, questionOptions } = answerSectionsFromAnswerFields(customAnswerFields);
-      return { customAnswerSections: sections, customQuestionOptions: questionOptions };
-    }
     const { sections, questionOptions } = answerSectionsFromTemplate(customTemplate, customTemplateAreas);
     return { customAnswerSections: sections, customQuestionOptions: questionOptions };
-  }, [templateMode, customTemplate, customTemplateAreas, customAnswerFields]);
+  }, [templateMode, customTemplate, customTemplateAreas]);
 
   const customQuestions = useMemo(() => Object.values(customAnswerSections).flat(), [customAnswerSections]);
 
@@ -3591,10 +2904,6 @@ export default function App() {
     }
   };
 
-  if (!auth?.accessToken) {
-    return <AuthPage onAuth={handleAuth} />;
-  }
-
   return (
     <div style={S.app}>
       <Header
@@ -3604,13 +2913,9 @@ export default function App() {
         filledCount={filledCount}
         errorCount={errorCount}
         ALL_Q={ALL_Q}
-        user={auth.user}
-        onLogout={logout}
       />
       <PageHero tab={tab} />
       <div style={S.body}>
-        {tab === "exams" && <ExamManagementTab token={auth.accessToken} />}
-
         {tab === "upload" && (
           <div>
             <div style={{ marginBottom: 14, padding: 14, background: "#f8faff", border: "1px solid #d0e4f7", borderRadius: 10 }}>
@@ -3871,44 +3176,7 @@ export default function App() {
         )}
 
         {tab === "errors" && <ErrorCheckTab result={result} answers={answers} sections={resultAnswerSections} scoring={resultScoring} onSaveCorrections={saveResultCorrections} />}
-        {tab === "ocr" && <OcrTab
-          result={result}
-          images={images}
-          initialSampleFile={builderSampleFile}
-          activeCustomFormId={customFormId}
-          onFormSaved={(form) => { loadCustomForms(); setTemplateMode("custom"); setCustomFormId(form.form_id); if (form.template) { setCustomTemplate(form.template); setCustomTemplateAreas(form.areas || []); setCustomAnswerFields(form.answerFields || form.answer_fields || []); setCustomTemplateError(""); } fetchCustomTemplate(form.form_id); setResult(null); setDetailRow(null); setTab("upload"); }}
-        />}
-        {tab === "forms" && <FormsManagementTab
-          customForms={customForms}
-          activeCustomFormId={customFormId}
-          activeFormTemplate={customTemplate}
-          activeFormAreas={customTemplateAreas}
-          activeFormLoading={customTemplateLoading}
-          activeFormError={customTemplateError}
-          onRefresh={loadCustomForms}
-          onLoadForm={(formId) => {
-            setTemplateMode("custom");
-            setCustomFormId(formId);
-            fetchCustomTemplate(formId);
-            setResult(null);
-            setDetailRow(null);
-          }}
-          onEditForm={(formId) => {
-            setTemplateMode("custom");
-            setCustomFormId(formId);
-            fetchCustomTemplate(formId);
-            setResult(null);
-            setDetailRow(null);
-            setTab("ocr");
-          }}
-          onClearActiveForm={() => {
-            setCustomFormId("default");
-            setCustomTemplate(null);
-            setCustomTemplateAreas([]);
-            setCustomAnswerFields([]);
-          }}
-        />}
-        {tab === "ai" && <AIGradingPage />}
+        {tab === "ocr" && <OcrTab result={result} images={images} initialSampleFile={builderSampleFile} onFormSaved={(form) => { loadCustomForms(); setTemplateMode("custom"); setCustomFormId(form.form_id); if (form.template) { setCustomTemplate(form.template); setCustomTemplateAreas(form.areas || []); setCustomTemplateError(""); } else { fetchCustomTemplate(form.form_id); } setResult(null); setDetailRow(null); setTab("upload"); }} />}
         {tab === "detect" && <DetectionSettingsTab />}
       </div>
 
@@ -3946,9 +3214,6 @@ const S = {
   secTitle: { margin: "0 0 10px", color: "#b71c1c", fontSize: 14 },
   ansGrid: { display: "flex", flexWrap: "wrap", gap: 8 },
   ansItem: { display: "flex", flexDirection: "column", alignItems: "center", gap: 3 },
-  authLabel: { display: "block", fontSize: 13, color: "#344054", fontWeight: 700, marginBottom: 12 },
-  authInput: { width: "100%", marginTop: 5, padding: "10px 12px", borderRadius: 8, border: "1px solid #c8d4e3", fontSize: 14, boxSizing: "border-box" },
-  formLabel: { display: "block", fontSize: 12, color: "#344054", fontWeight: 700 },
   qLabel: { fontSize: 11, color: "#666", fontWeight: 600 },
   smallLabel: { display: "block", fontSize: 11, color: "#555", fontWeight: 700, margin: "8px 0 3px" },
   sel: { width: 52, padding: "5px 2px", borderRadius: 6, border: "1px solid #ccc", fontSize: 14, textAlign: "center", cursor: "pointer" },
