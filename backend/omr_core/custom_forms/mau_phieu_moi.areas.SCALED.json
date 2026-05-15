@@ -1,0 +1,209 @@
+[
+  {
+    "key": "omr_1",
+    "label": "OMR-1",
+    "type": "omr",
+    "box": [
+      722,
+      139,
+      848,
+      425
+    ],
+    "lang": "vi",
+    "blockName": "SoBaoDanh",
+    "semanticType": "SBD",
+    "labelPrefix": "sbd",
+    "labelStart": 1,
+    "labelCount": 6,
+    "physicalRows": 10,
+    "physicalCols": 6,
+    "autoFit": true,
+    "direction": "vertical",
+    "fieldType": "QTYPE_INT",
+    "fieldLabels": "sbd1..6",
+    "bubbleValues": "",
+    "bubblesGap": 29,
+    "labelsGap": 22,
+    "bubbleDimensions": [
+      16,
+      21
+    ],
+    "origin": [
+      722,
+      139
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": true,
+    "includeInAnswerKey": false,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_2",
+    "label": "OMR-2",
+    "type": "omr",
+    "box": [
+      873,
+      142,
+      934,
+      423
+    ],
+    "lang": "vi",
+    "blockName": "MaDe",
+    "semanticType": "MA_DE",
+    "labelPrefix": "made",
+    "labelStart": 1,
+    "labelCount": 3,
+    "physicalRows": 10,
+    "physicalCols": 3,
+    "autoFit": true,
+    "direction": "vertical",
+    "fieldType": "QTYPE_INT",
+    "fieldLabels": "made1..3",
+    "bubbleValues": "",
+    "bubblesGap": 29,
+    "labelsGap": 23,
+    "bubbleDimensions": [
+      15,
+      21
+    ],
+    "origin": [
+      873,
+      142
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": true,
+    "includeInAnswerKey": false,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_3",
+    "label": "OMR-3",
+    "type": "omr",
+    "box": [
+      94,
+      503,
+      243,
+      745
+    ],
+    "lang": "vi",
+    "blockName": "OMR_Block_3",
+    "semanticType": "MCQ4",
+    "labelPrefix": "q",
+    "labelStart": 21,
+    "labelCount": 10,
+    "physicalRows": 10,
+    "physicalCols": 4,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_MCQ4",
+    "fieldLabels": "q21..30",
+    "bubbleValues": "",
+    "bubblesGap": 40,
+    "labelsGap": 25,
+    "bubbleDimensions": [
+      28,
+      18
+    ],
+    "origin": [
+      94,
+      503
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "ocr_4",
+    "label": "OCR-4",
+    "type": "ocr",
+    "box": [
+      227,
+      6,
+      703,
+      56
+    ],
+    "lang": "vi"
+  },
+  {
+    "key": "omr_5",
+    "label": "OMR-5",
+    "type": "omr",
+    "box": [
+      94,
+      835,
+      163,
+      935
+    ],
+    "lang": "vi",
+    "blockName": "DungSai1",
+    "semanticType": "TRUE_FALSE",
+    "labelPrefix": "ds",
+    "labelStart": 1,
+    "labelCount": 4,
+    "physicalRows": 4,
+    "physicalCols": 2,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_TRUE_FALSE",
+    "fieldLabels": "ds1..4",
+    "bubbleValues": "",
+    "bubblesGap": 43,
+    "labelsGap": 27,
+    "bubbleDimensions": [
+      25,
+      19
+    ],
+    "origin": [
+      94,
+      835
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_6",
+    "label": "OMR-6",
+    "type": "omr",
+    "box": [
+      175,
+      836,
+      243,
+      935
+    ],
+    "lang": "vi",
+    "blockName": "DungSai2",
+    "semanticType": "TRUE_FALSE",
+    "labelPrefix": "ds",
+    "labelStart": 5,
+    "labelCount": 4,
+    "physicalRows": 4,
+    "physicalCols": 2,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_TRUE_FALSE",
+    "fieldLabels": "ds5..8",
+    "bubbleValues": "",
+    "bubblesGap": 43,
+    "labelsGap": 27,
+    "bubbleDimensions": [
+      25,
+      18
+    ],
+    "origin": [
+      175,
+      836
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  }
+]

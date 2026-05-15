@@ -5,21 +5,27 @@ api.py — FastAPI backend cho VJU OMR Web
 
 import base64
 import csv
+import hashlib
+import hmac
 import glob
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
+import copy
+from datetime import datetime
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Body
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile, Body
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 
@@ -39,8 +45,18 @@ GRADE_PY    = BASE_DIR / "grade.py"
 OCR_AREAS   = OMR_CORE / "ocr_areas.json"
 CUSTOM_FORMS = OMR_CORE / "custom_forms"
 WORK_DIR    = BASE_DIR / "workdir"
+DATA_DIR    = BASE_DIR / "data"
 WORK_DIR.mkdir(exist_ok=True)
+DATA_DIR.mkdir(exist_ok=True)
 CUSTOM_FORMS.mkdir(exist_ok=True)
+USERS_DB = DATA_DIR / "users.json"
+REFRESH_DB = DATA_DIR / "refresh_tokens.json"
+EXAMS_DB = DATA_DIR / "exams.json"
+EXAM_PDF_DIR = DATA_DIR / "exam_pdfs"
+EXAM_PDF_DIR.mkdir(exist_ok=True)
+AUTH_SECRET = os.environ.get("AUTH_SECRET") or os.environ.get("SECRET_KEY") or "dev-change-me"
+ACCESS_TOKEN_TTL_SECONDS = int(os.environ.get("ACCESS_TOKEN_TTL_SECONDS", "900"))
+REFRESH_TOKEN_TTL_SECONDS = int(os.environ.get("REFRESH_TOKEN_TTL_SECONDS", str(60 * 60 * 24 * 30)))
 PADDLE_CACHE_DIR = WORK_DIR / "paddlex_cache"
 PADDLE_CACHE_DIR.mkdir(exist_ok=True)
 os.environ.setdefault("PADDLE_PDX_CACHE_HOME", str(PADDLE_CACHE_DIR))
@@ -61,9 +77,374 @@ from src.processors.manager import PROCESSOR_MANAGER
 from src.template import Template
 from src.utils.image import ImageUtils
 from src.utils.parsing import open_config_with_defaults
+from ai_grading.ai_routes import router as ai_grading_router
+
+app.include_router(ai_grading_router)
 
 PADDLE_OCR_CACHE = {}
 EASYOCR_CACHE = {}
+
+
+def load_json_file(path: Path, default):
+    if not path.exists():
+        return copy.deepcopy(default)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return copy.deepcopy(default)
+
+
+def save_json_file(path: Path, data):
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def now_iso():
+    return datetime.utcnow().replace(microsecond=0).isoformat() + "Z"
+
+
+def validate_email(email: str) -> str:
+    cleaned = (email or "").strip().lower()
+    if not re.match(r"^[^@\s]+@[^@\s]+\.[^@\s]+$", cleaned):
+        raise HTTPException(400, "Email không hợp lệ")
+    return cleaned
+
+
+def hash_password(password: str, salt: str | None = None) -> str:
+    if not password or len(password) < 6:
+        raise HTTPException(400, "Mật khẩu phải có ít nhất 6 ký tự")
+    salt = salt or base64.urlsafe_b64encode(os.urandom(16)).decode("utf-8")
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120000)
+    return f"pbkdf2_sha256$120000${salt}${base64.urlsafe_b64encode(digest).decode('utf-8')}"
+
+
+def verify_password(password: str, stored_hash: str) -> bool:
+    try:
+        algo, iterations, salt, digest = stored_hash.split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        raw = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), int(iterations))
+        expected = base64.urlsafe_b64encode(raw).decode("utf-8")
+        return hmac.compare_digest(expected, digest)
+    except Exception:
+        return False
+
+
+def b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
+
+
+def b64url_decode(data: str) -> bytes:
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode(data + padding)
+
+
+def create_access_token(user_id: str, email: str) -> str:
+    header = {"alg": "HS256", "typ": "JWT"}
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "iat": int(time.time()),
+        "exp": int(time.time()) + ACCESS_TOKEN_TTL_SECONDS,
+        "type": "access",
+    }
+    signing_input = f"{b64url_encode(json.dumps(header, separators=(',', ':')).encode())}.{b64url_encode(json.dumps(payload, separators=(',', ':')).encode())}"
+    signature = hmac.new(AUTH_SECRET.encode("utf-8"), signing_input.encode("utf-8"), hashlib.sha256).digest()
+    return f"{signing_input}.{b64url_encode(signature)}"
+
+
+def decode_access_token(token: str) -> dict:
+    try:
+        header_b64, payload_b64, signature_b64 = token.split(".", 2)
+        signing_input = f"{header_b64}.{payload_b64}"
+        expected = b64url_encode(hmac.new(AUTH_SECRET.encode("utf-8"), signing_input.encode("utf-8"), hashlib.sha256).digest())
+        if not hmac.compare_digest(expected, signature_b64):
+            raise ValueError("bad signature")
+        payload = json.loads(b64url_decode(payload_b64))
+        if payload.get("type") != "access" or int(payload.get("exp", 0)) < int(time.time()):
+            raise ValueError("expired")
+        return payload
+    except Exception:
+        raise HTTPException(401, "Token không hợp lệ hoặc đã hết hạn")
+
+
+def public_user(user: dict) -> dict:
+    return {
+        "id": user["id"],
+        "email": user["email"],
+        "name": user.get("name") or user["email"].split("@")[0],
+        "created_at": user.get("created_at"),
+    }
+
+
+def issue_tokens(user: dict) -> dict:
+    refresh_token = b64url_encode(os.urandom(32))
+    refresh_tokens = load_json_file(REFRESH_DB, {})
+    refresh_tokens[hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()] = {
+        "user_id": user["id"],
+        "expires_at": int(time.time()) + REFRESH_TOKEN_TTL_SECONDS,
+        "created_at": now_iso(),
+    }
+    save_json_file(REFRESH_DB, refresh_tokens)
+    return {
+        "access_token": create_access_token(user["id"], user["email"]),
+        "refresh_token": refresh_token,
+        "token_type": "bearer",
+        "expires_in": ACCESS_TOKEN_TTL_SECONDS,
+        "user": public_user(user),
+    }
+
+
+def get_current_user(authorization: str | None = Header(default=None)) -> dict:
+    if not authorization or not authorization.lower().startswith("bearer "):
+        raise HTTPException(401, "Thiếu access token")
+    payload = decode_access_token(authorization.split(" ", 1)[1].strip())
+    users = load_json_file(USERS_DB, {})
+    user = users.get(payload["sub"])
+    if not user:
+        raise HTTPException(401, "Tài khoản không tồn tại")
+    return user
+
+
+def exam_belongs_to_user(exam: dict, user: dict) -> bool:
+    return exam.get("owner_id") == user["id"]
+
+
+@app.post("/auth/register")
+def auth_register(payload: dict = Body(...)):
+    email = validate_email(payload.get("email"))
+    password = payload.get("password") or ""
+    name = (payload.get("name") or "").strip()
+    users = load_json_file(USERS_DB, {})
+    if any(user.get("email") == email for user in users.values()):
+        raise HTTPException(409, "Email đã được đăng ký")
+    user_id = uuid.uuid4().hex
+    user = {
+        "id": user_id,
+        "email": email,
+        "name": name or email.split("@")[0],
+        "password_hash": hash_password(password),
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+    }
+    users[user_id] = user
+    save_json_file(USERS_DB, users)
+    return issue_tokens(user)
+
+
+@app.post("/auth/login")
+def auth_login(payload: dict = Body(...)):
+    email = validate_email(payload.get("email"))
+    password = payload.get("password") or ""
+    users = load_json_file(USERS_DB, {})
+    user = next((item for item in users.values() if item.get("email") == email), None)
+    if not user or not verify_password(password, user.get("password_hash", "")):
+        raise HTTPException(401, "Email hoặc mật khẩu không đúng")
+    return issue_tokens(user)
+
+
+@app.post("/auth/refresh")
+def auth_refresh(payload: dict = Body(...)):
+    refresh_token = payload.get("refresh_token") or ""
+    token_hash = hashlib.sha256(refresh_token.encode("utf-8")).hexdigest()
+    refresh_tokens = load_json_file(REFRESH_DB, {})
+    token_record = refresh_tokens.get(token_hash)
+    if not token_record or int(token_record.get("expires_at", 0)) < int(time.time()):
+        refresh_tokens.pop(token_hash, None)
+        save_json_file(REFRESH_DB, refresh_tokens)
+        raise HTTPException(401, "Refresh token không hợp lệ hoặc đã hết hạn")
+    users = load_json_file(USERS_DB, {})
+    user = users.get(token_record["user_id"])
+    if not user:
+        raise HTTPException(401, "Tài khoản không tồn tại")
+    refresh_tokens.pop(token_hash, None)
+    save_json_file(REFRESH_DB, refresh_tokens)
+    return issue_tokens(user)
+
+
+@app.get("/auth/me")
+def auth_me(user: dict = Depends(get_current_user)):
+    return {"user": public_user(user)}
+
+
+@app.post("/auth/logout")
+def auth_logout(payload: dict = Body(default={})):
+    refresh_token = payload.get("refresh_token") or ""
+    if refresh_token:
+        refresh_tokens = load_json_file(REFRESH_DB, {})
+        refresh_tokens.pop(hashlib.sha256(refresh_token.encode("utf-8")).hexdigest(), None)
+        save_json_file(REFRESH_DB, refresh_tokens)
+    return {"status": "ok"}
+
+
+def sanitize_exam_payload(payload: dict, partial: bool = False) -> dict:
+    fields = {}
+    text_fields = ["name", "subject", "grade_level", "description"]
+    numeric_fields = ["question_count", "max_score"]
+    for key in text_fields:
+        if key in payload:
+            fields[key] = str(payload.get(key) or "").strip()
+    for key in numeric_fields:
+        if key in payload:
+            try:
+                value = float(payload.get(key))
+                fields[key] = int(value) if key == "question_count" else value
+            except (TypeError, ValueError):
+                raise HTTPException(400, f"{key} không hợp lệ")
+    if not partial:
+        required = ["name", "subject", "grade_level", "question_count", "max_score"]
+        missing = [key for key in required if key not in fields or fields[key] in ("", None)]
+        if missing:
+            raise HTTPException(400, "Thiếu thông tin kỳ thi: " + ", ".join(missing))
+    if "question_count" in fields and fields["question_count"] <= 0:
+        raise HTTPException(400, "Số câu hỏi phải lớn hơn 0")
+    if "max_score" in fields and fields["max_score"] <= 0:
+        raise HTTPException(400, "Thang điểm phải lớn hơn 0")
+    return fields
+
+
+@app.get("/exams")
+def list_exams(user: dict = Depends(get_current_user)):
+    exams = load_json_file(EXAMS_DB, {})
+    rows = [exam for exam in exams.values() if exam_belongs_to_user(exam, user)]
+    rows.sort(key=lambda item: item.get("created_at", ""), reverse=True)
+    return {"exams": rows}
+
+
+@app.get("/exam-history")
+def exams_history(user: dict = Depends(get_current_user)):
+    exams = load_json_file(EXAMS_DB, {})
+    rows = [exam for exam in exams.values() if exam_belongs_to_user(exam, user)]
+    rows.sort(key=lambda item: item.get("updated_at", ""), reverse=True)
+    return {"history": rows}
+
+
+@app.post("/exams")
+def create_exam(payload: dict = Body(...), user: dict = Depends(get_current_user)):
+    fields = sanitize_exam_payload(payload)
+    exams = load_json_file(EXAMS_DB, {})
+    exam_id = uuid.uuid4().hex
+    exam = {
+        "id": exam_id,
+        "owner_id": user["id"],
+        "name": fields["name"],
+        "subject": fields["subject"],
+        "grade_level": fields["grade_level"],
+        "question_count": fields["question_count"],
+        "max_score": fields["max_score"],
+        "description": fields.get("description", ""),
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "graded_count": 0,
+    }
+    exams[exam_id] = exam
+    save_json_file(EXAMS_DB, exams)
+    return {"exam": exam}
+
+
+@app.get("/exams/{exam_id}")
+def get_exam(exam_id: str, user: dict = Depends(get_current_user)):
+    exam = load_json_file(EXAMS_DB, {}).get(exam_id)
+    if not exam or not exam_belongs_to_user(exam, user):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    return {"exam": exam}
+
+
+@app.put("/exams/{exam_id}")
+def update_exam(exam_id: str, payload: dict = Body(...), user: dict = Depends(get_current_user)):
+    exams = load_json_file(EXAMS_DB, {})
+    exam = exams.get(exam_id)
+    if not exam or not exam_belongs_to_user(exam, user):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    exam.update(sanitize_exam_payload(payload, partial=True))
+    exam["updated_at"] = now_iso()
+    exams[exam_id] = exam
+    save_json_file(EXAMS_DB, exams)
+    return {"exam": exam}
+
+
+@app.delete("/exams/{exam_id}")
+def delete_exam(exam_id: str, user: dict = Depends(get_current_user)):
+    exams = load_json_file(EXAMS_DB, {})
+    exam = exams.get(exam_id)
+    if not exam or not exam_belongs_to_user(exam, user):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    del exams[exam_id]
+    save_json_file(EXAMS_DB, exams)
+    pdf_path = EXAM_PDF_DIR / f"{exam_id}.pdf"
+    if pdf_path.exists():
+        pdf_path.unlink()
+    return {"status": "ok"}
+
+
+@app.get("/exams/{exam_id}/sheet.pdf")
+def download_exam_sheet(exam_id: str, user: dict = Depends(get_current_user)):
+    exam = load_json_file(EXAMS_DB, {}).get(exam_id)
+    if not exam or not exam_belongs_to_user(exam, user):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    pdf_path = EXAM_PDF_DIR / f"{exam_id}.pdf"
+    if not pdf_path.exists() or pdf_path.stat().st_mtime < time.time() - 2:
+        generate_exam_sheet_pdf(exam, pdf_path)
+    return FileResponse(str(pdf_path), filename=f"{safe_form_id(exam['name'])}_phieu_thi.pdf", media_type="application/pdf")
+
+
+def generate_exam_sheet_pdf(exam: dict, output_path: Path):
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.units import mm
+        from reportlab.pdfgen import canvas
+    except Exception:
+        raise HTTPException(500, "Thiếu thư viện reportlab. Cài dependency trong backend/requirements-paddle.txt rồi chạy lại server.")
+
+    c = canvas.Canvas(str(output_path), pagesize=A4)
+    width, height = A4
+    margin = 18 * mm
+    y = height - margin
+    c.setFont("Helvetica-Bold", 16)
+    c.drawString(margin, y, "PHIEU TRA LOI TRAC NGHIEM")
+    y -= 8 * mm
+    c.setFont("Helvetica", 10)
+    c.drawString(margin, y, f"Ky thi: {exam.get('name', '')}")
+    y -= 5 * mm
+    c.drawString(margin, y, f"Mon hoc: {exam.get('subject', '')}    Khoi lop: {exam.get('grade_level', '')}    Thang diem: {exam.get('max_score', '')}")
+    y -= 10 * mm
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(margin, y, "Thong tin thi sinh")
+    y -= 7 * mm
+    c.setFont("Helvetica", 10)
+    for label in ["Ho va ten", "So bao danh", "Lop", "Ma de"]:
+        c.drawString(margin, y, f"{label}:")
+        c.line(margin + 25 * mm, y - 1 * mm, width - margin, y - 1 * mm)
+        y -= 7 * mm
+    y -= 4 * mm
+    c.setFont("Helvetica-Bold", 11)
+    c.drawString(margin, y, "Phan tra loi")
+    y -= 7 * mm
+    c.setFont("Helvetica", 9)
+    q_count = int(exam.get("question_count") or 0)
+    col_width = 42 * mm
+    row_gap = 7 * mm
+    bubble_gap = 7 * mm
+    start_y = y
+    for i in range(q_count):
+        col = i // 25
+        row = i % 25
+        x = margin + col * col_width
+        yy = start_y - row * row_gap
+        if yy < margin:
+            c.showPage()
+            start_y = height - margin
+            col = 0
+            row = 0
+            x = margin
+            yy = start_y
+        c.drawString(x, yy, f"{i + 1:02d}")
+        for opt_idx, opt in enumerate(["A", "B", "C", "D"]):
+            bx = x + 11 * mm + opt_idx * bubble_gap
+            c.circle(bx, yy + 1.5 * mm, 2.2 * mm)
+            c.drawCentredString(bx, yy - 3.7 * mm, opt)
+    c.save()
 
 
 def patch_config_no_display(config_path: Path):
@@ -182,7 +563,7 @@ def normalize_image_with_markers(image, target_size=DEFAULT_PAGE_SIZE, file_path
     return normalized, info
 
 
-def warp_image_with_anchor(image_path_or_img, anchor_points, target_size=DEFAULT_PAGE_SIZE):
+def build_anchor_warp_geometry(image_path_or_img, anchor_points, target_size=DEFAULT_PAGE_SIZE):
     """
     anchor_points: [[x1,y1], [x2,y2], [x3,y3], [x4,y4]] 
     theo thứ tự: Top-Left, Top-Right, Bottom-Right, Bottom-Left
@@ -193,7 +574,7 @@ def warp_image_with_anchor(image_path_or_img, anchor_points, target_size=DEFAULT
         img = image_path_or_img
         
     if img is None:
-        return None
+        return None, None, None, None
 
     pts_src = np.array(anchor_points, dtype="float32")
     if pts_src.shape != (4, 2):
@@ -232,12 +613,464 @@ def warp_image_with_anchor(image_path_or_img, anchor_points, target_size=DEFAULT
     ], dtype="float32")
     
     matrix = cv2.getPerspectiveTransform(pts_src, pts_dst)
+    return img, matrix, pts_src, pts_dst
+
+
+def warp_image_with_anchor(image_path_or_img, anchor_points, target_size=DEFAULT_PAGE_SIZE, return_matrix=False):
+    img, matrix, _pts_src, _pts_dst = build_anchor_warp_geometry(
+        image_path_or_img,
+        anchor_points,
+        target_size=target_size,
+    )
+    if img is None:
+        return (None, None) if return_matrix else None
     warped = cv2.warpPerspective(img, matrix, target_size)
     
     if isinstance(image_path_or_img, (str, Path)):
         cv2.imwrite(str(image_path_or_img), warped)
-        return warped
-    return warped
+    return (warped, matrix) if return_matrix else warped
+
+
+def _positive_int(value, default=1, minimum=1) -> int:
+    try:
+        parsed = int(round(float(value)))
+    except (TypeError, ValueError):
+        parsed = int(default)
+    return max(minimum, parsed)
+
+
+def _scale_pair(value, scale_x: float, scale_y: float, *, minimum=0) -> list[int]:
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return value
+    return [
+        _positive_int(value[0] * scale_x, minimum, minimum),
+        _positive_int(value[1] * scale_y, minimum, minimum),
+    ]
+
+
+def _scale_gap(value, scale_x: float, scale_y: float, axis: str):
+    if isinstance(value, (list, tuple)) and len(value) >= 2:
+        return _scale_pair(value, scale_x, scale_y, minimum=1)
+    if isinstance(value, (int, float)):
+        if axis == "x":
+            scale = scale_x
+        elif axis == "y":
+            scale = scale_y
+        else:
+            scale = (scale_x + scale_y) / 2
+        return _positive_int(value * scale, 1, 1)
+    return value
+
+
+def _builder_size_from_data(meta_data, areas_data, template_data) -> tuple[int | None, int | None, str]:
+    key_pairs = (
+        ("image_width", "image_height"),
+        ("page_width", "page_height"),
+        ("builder_width", "builder_height"),
+    )
+    for source_name, source in (("meta", meta_data), ("areas", areas_data)):
+        if isinstance(source, dict):
+            for width_key, height_key in key_pairs:
+                width = source.get(width_key)
+                height = source.get(height_key)
+                if width and height:
+                    return int(width), int(height), f"{source_name}.{width_key}/{height_key}"
+    page_dimensions = template_data.get("pageDimensions") if isinstance(template_data, dict) else None
+    if isinstance(page_dimensions, (list, tuple)) and len(page_dimensions) >= 2:
+        return int(page_dimensions[0]), int(page_dimensions[1]), "template.pageDimensions"
+    return None, None, "missing"
+
+
+def scale_template_to_target(template_data, target_width, target_height, builder_width=None, builder_height=None):
+    original_page_dimensions = template_data.get("pageDimensions") or []
+    if not builder_width or not builder_height:
+        if isinstance(original_page_dimensions, (list, tuple)) and len(original_page_dimensions) >= 2:
+            builder_width, builder_height = original_page_dimensions[:2]
+    if not builder_width or not builder_height:
+        raise ValueError("Không xác định được builder_width/builder_height để scale template")
+
+    target_width = int(target_width)
+    target_height = int(target_height)
+    builder_width = int(builder_width)
+    builder_height = int(builder_height)
+    scale_x = target_width / builder_width
+    scale_y = target_height / builder_height
+
+    scaled_template = copy.deepcopy(template_data)
+    scaled_template["pageDimensions"] = [target_width, target_height]
+
+    for block in (scaled_template.get("fieldBlocks") or {}).values():
+        if not isinstance(block, dict):
+            continue
+        direction = str(block.get("direction") or block.get("orientation") or "").strip().lower()
+        if not direction:
+            field_type = str(block.get("fieldType") or "").strip()
+            direction = FIELD_TYPE_DIRECTIONS.get(field_type, "")
+
+        if "origin" in block:
+            block["origin"] = _scale_pair(block["origin"], scale_x, scale_y, minimum=0)
+        if "bubbleDimensions" in block:
+            block["bubbleDimensions"] = _scale_pair(block["bubbleDimensions"], scale_x, scale_y, minimum=1)
+
+        if direction == "horizontal":
+            bubbles_axis = "x"
+            labels_axis = "y"
+        elif direction == "vertical":
+            bubbles_axis = "y"
+            labels_axis = "x"
+        else:
+            bubbles_axis = "avg"
+            labels_axis = "avg"
+
+        if "bubblesGap" in block:
+            block["bubblesGap"] = _scale_gap(block["bubblesGap"], scale_x, scale_y, bubbles_axis)
+        if "labelsGap" in block:
+            block["labelsGap"] = _scale_gap(block["labelsGap"], scale_x, scale_y, labels_axis)
+
+        for key in ("scanBox", "dimensions", "offset", "topLeft", "bottomRight", "size"):
+            if key in block:
+                block[key] = _scale_pair(block[key], scale_x, scale_y, minimum=0)
+
+    return scaled_template, {
+        "original_page_dimensions": original_page_dimensions,
+        "target_size": [target_width, target_height],
+        "builder_size": [builder_width, builder_height],
+        "scale_x": scale_x,
+        "scale_y": scale_y,
+        "scaled_page_dimensions": scaled_template.get("pageDimensions"),
+    }
+
+
+def _scale_area_scalar(key: str, value, scale_x: float, scale_y: float):
+    if not isinstance(value, (int, float)):
+        return value
+    key_lower = str(key or "").lower()
+    if key_lower in {"x", "x1", "x2", "left", "right", "cx", "centerx"}:
+        return _positive_int(value * scale_x, 0, 0)
+    if key_lower in {"y", "y1", "y2", "top", "bottom", "cy", "centery"}:
+        return _positive_int(value * scale_y, 0, 0)
+    if key_lower in {"width", "w"}:
+        return _positive_int(value * scale_x, 0, 0)
+    if key_lower in {"height", "h"}:
+        return _positive_int(value * scale_y, 0, 0)
+    return value
+
+
+def _scale_area_points(points, scale_x: float, scale_y: float):
+    if not isinstance(points, list):
+        return points
+    scaled = []
+    for point in points:
+        if isinstance(point, (list, tuple)) and len(point) >= 2:
+            scaled.append(_scale_pair(point, scale_x, scale_y, minimum=0))
+        elif isinstance(point, dict):
+            scaled.append(_scale_area_object(point, scale_x, scale_y))
+        else:
+            scaled.append(point)
+    return scaled
+
+
+def _scale_area_list(key: str, value, scale_x: float, scale_y: float):
+    if not isinstance(value, list):
+        return value
+    key_lower = str(key or "").lower()
+    if key_lower in {"box", "rect", "scanbox", "croprect", "crop_rect"} and len(value) >= 4:
+        return [
+            _positive_int(value[0] * scale_x, 0, 0),
+            _positive_int(value[1] * scale_y, 0, 0),
+            _positive_int(value[2] * scale_x, 0, 0),
+            _positive_int(value[3] * scale_y, 0, 0),
+            *value[4:],
+        ]
+    if key_lower in {"origin", "offset", "topleft", "bottomright", "size", "dimensions"} and len(value) >= 2:
+        return _scale_pair(value, scale_x, scale_y, minimum=0)
+    if key_lower in {"bubbledimensions"} and len(value) >= 2:
+        return _scale_pair(value, scale_x, scale_y, minimum=1)
+    if key_lower in {"polygon", "points"}:
+        return _scale_area_points(value, scale_x, scale_y)
+    return [
+        _scale_area_object(item, scale_x, scale_y) if isinstance(item, dict) else item
+        for item in value
+    ]
+
+
+def _scale_area_object(area_obj, scale_x: float, scale_y: float):
+    if not isinstance(area_obj, dict):
+        return area_obj
+    scaled = {}
+    direction = str(area_obj.get("direction") or area_obj.get("orientation") or "").strip().lower()
+    if direction == "horizontal":
+        bubbles_axis = "x"
+        labels_axis = "y"
+    elif direction == "vertical":
+        bubbles_axis = "y"
+        labels_axis = "x"
+    else:
+        bubbles_axis = "avg"
+        labels_axis = "avg"
+    for key, value in area_obj.items():
+        if key == "bubblesGap":
+            scaled[key] = _scale_gap(value, scale_x, scale_y, bubbles_axis)
+        elif key == "labelsGap":
+            scaled[key] = _scale_gap(value, scale_x, scale_y, labels_axis)
+        elif isinstance(value, dict):
+            scaled[key] = _scale_area_object(value, scale_x, scale_y)
+        elif isinstance(value, list):
+            scaled[key] = _scale_area_list(key, value, scale_x, scale_y)
+        else:
+            scaled[key] = _scale_area_scalar(key, value, scale_x, scale_y)
+    return scaled
+
+
+def scale_areas_to_target(areas_data, target_width, target_height, builder_width=None, builder_height=None):
+    if not builder_width or not builder_height:
+        raise ValueError("Không xác định được builder_width/builder_height để scale areas")
+
+    target_width = int(target_width)
+    target_height = int(target_height)
+    builder_width = int(builder_width)
+    builder_height = int(builder_height)
+    scale_x = target_width / builder_width
+    scale_y = target_height / builder_height
+
+    scaled_areas = [
+        _scale_area_object(area, scale_x, scale_y)
+        for area in copy.deepcopy(areas_data or [])
+    ]
+    return scaled_areas, {
+        "original_page_dimensions": [builder_width, builder_height],
+        "runtime_page_dimensions": [target_width, target_height],
+        "scale_x": scale_x,
+        "scale_y": scale_y,
+    }
+
+
+def _dimensions_from_mapping(source: dict | None):
+    if not isinstance(source, dict):
+        return None
+    for key in ("pageDimensions", "page_dimensions"):
+        dims = source.get(key)
+        if isinstance(dims, (list, tuple)) and len(dims) >= 2:
+            try:
+                return int(dims[0]), int(dims[1]), key
+            except (TypeError, ValueError):
+                pass
+    key_pairs = (
+        ("builder_width", "builder_height"),
+        ("page_width", "page_height"),
+        ("image_width", "image_height"),
+    )
+    for width_key, height_key in key_pairs:
+        width = source.get(width_key)
+        height = source.get(height_key)
+        if width and height:
+            try:
+                return int(width), int(height), f"{width_key}/{height_key}"
+            except (TypeError, ValueError):
+                pass
+    return None
+
+
+def _max_area_coordinate(area: dict) -> tuple[int, int]:
+    max_x, max_y = 0, 0
+    if not isinstance(area, dict):
+        return max_x, max_y
+    for key in ("box", "rect", "scanBox", "cropRect", "crop_rect"):
+        value = area.get(key)
+        if isinstance(value, (list, tuple)) and len(value) >= 4:
+            try:
+                max_x = max(max_x, int(float(value[2])))
+                max_y = max(max_y, int(float(value[3])))
+            except (TypeError, ValueError):
+                pass
+    for key in ("origin", "topLeft", "bottomRight", "offset"):
+        value = area.get(key)
+        if isinstance(value, (list, tuple)) and len(value) >= 2:
+            try:
+                max_x = max(max_x, int(float(value[0])))
+                max_y = max(max_y, int(float(value[1])))
+            except (TypeError, ValueError):
+                pass
+    for key in ("polygon", "points"):
+        points = area.get(key)
+        if isinstance(points, list):
+            for point in points:
+                if isinstance(point, (list, tuple)) and len(point) >= 2:
+                    try:
+                        max_x = max(max_x, int(float(point[0])))
+                        max_y = max(max_y, int(float(point[1])))
+                    except (TypeError, ValueError):
+                        pass
+    return max_x, max_y
+
+
+def preview_builder_size_from_payload(area: dict, payload: dict, target_width: int, target_height: int):
+    sources = (
+        ("area", area),
+        ("payload", payload),
+        ("payload.template", payload.get("template") if isinstance(payload, dict) else None),
+    )
+    for source_name, source in sources:
+        dims = _dimensions_from_mapping(source)
+        if dims:
+            width, height, key = dims
+            return width, height, f"{source_name}.{key}"
+
+    max_x, max_y = _max_area_coordinate(area)
+    if max_x > target_width or max_y > target_height:
+        return 2480, 3508, "fallback_2480x3508_area_exceeds_target"
+    return target_width, target_height, "target_size_area_already_runtime"
+
+
+def scale_preview_area_to_target(area: dict, payload: dict, target_width: int, target_height: int):
+    builder_width, builder_height, builder_source = preview_builder_size_from_payload(
+        area,
+        payload,
+        target_width,
+        target_height,
+    )
+    scaled_areas, info = scale_areas_to_target(
+        [area],
+        target_width,
+        target_height,
+        builder_width=builder_width,
+        builder_height=builder_height,
+    )
+    info["builder_source"] = builder_source
+    return (scaled_areas[0] if scaled_areas else copy.deepcopy(area)), info
+
+
+def transform_point_by_homography(point, matrix) -> list[int]:
+    if not isinstance(point, (list, tuple)) or len(point) < 2:
+        return point
+    pts = np.array([[[float(point[0]), float(point[1])]]], dtype="float32")
+    transformed = cv2.perspectiveTransform(pts, np.array(matrix, dtype="float32"))[0][0]
+    return [_positive_int(transformed[0], 0, 0), _positive_int(transformed[1], 0, 0)]
+
+
+def transform_box_by_homography(box, matrix) -> list[int]:
+    if not isinstance(box, (list, tuple)) or len(box) < 4:
+        return box
+    x1, y1, x2, y2 = [float(v) for v in box[:4]]
+    corners = np.array([[
+        [x1, y1],
+        [x2, y1],
+        [x2, y2],
+        [x1, y2],
+    ]], dtype="float32")
+    transformed = cv2.perspectiveTransform(corners, np.array(matrix, dtype="float32"))[0]
+    min_x = np.min(transformed[:, 0])
+    min_y = np.min(transformed[:, 1])
+    max_x = np.max(transformed[:, 0])
+    max_y = np.max(transformed[:, 1])
+    return [
+        _positive_int(min_x, 0, 0),
+        _positive_int(min_y, 0, 0),
+        _positive_int(max_x, 0, 0),
+        _positive_int(max_y, 0, 0),
+    ]
+
+
+def transform_preview_area_by_homography(area: dict, matrix):
+    transformed = copy.deepcopy(area)
+    if "box" in transformed:
+        transformed["box"] = transform_box_by_homography(transformed.get("box"), matrix)
+    if "origin" in transformed:
+        transformed["origin"] = transform_point_by_homography(transformed.get("origin"), matrix)
+    for key in ("polygon", "points"):
+        points = transformed.get(key)
+        if isinstance(points, list):
+            transformed[key] = [
+                transform_point_by_homography(point, matrix)
+                if isinstance(point, (list, tuple)) and len(point) >= 2
+                else point
+                for point in points
+            ]
+    return transformed
+
+
+def expand_preview_area_box(area: dict, target_width: int, target_height: int):
+    if not isinstance(area, dict):
+        return area
+    box = area.get("box")
+    if not isinstance(box, list) or len(box) < 4:
+        return area
+    bubble_dimensions = area.get("bubbleDimensions") or [0, 0]
+    max_bubble = 0
+    if isinstance(bubble_dimensions, (list, tuple)) and len(bubble_dimensions) >= 2:
+        try:
+            max_bubble = max(float(bubble_dimensions[0]), float(bubble_dimensions[1]))
+        except (TypeError, ValueError):
+            max_bubble = 0
+    pad = max(4, int(math.ceil(max_bubble / 4)))
+    expanded = copy.deepcopy(area)
+    x1, y1, x2, y2 = [int(v) for v in box[:4]]
+    expanded["box"] = [
+        max(0, x1 - pad),
+        max(0, y1 - pad),
+        min(int(target_width), x2 + pad),
+        min(int(target_height), y2 + pad),
+    ]
+    expanded["_previewBoxPadding"] = pad
+    return expanded
+
+
+def autofit_preview_area_geometry(area: dict):
+    if not isinstance(area, dict) or not bool_from_payload(area.get("autoFit"), False):
+        return area
+    fitted = autofit_geometry_from_box(
+        area,
+        direction=str(area.get("direction") or "horizontal"),
+        field_type=str(area.get("fieldType") or ""),
+        physical_rows=parse_positive_int(area.get("physicalRows"), 1),
+        physical_cols=parse_positive_int(area.get("physicalCols"), 1),
+    )
+    next_area = copy.deepcopy(area)
+    for key in ("origin", "bubbleDimensions", "bubblesGap", "labelsGap"):
+        next_area[key] = fitted[key]
+    return next_area
+
+
+def transform_runtime_areas_by_homography(areas_data, matrix):
+    transformed = []
+    for area in copy.deepcopy(areas_data or []):
+        if not isinstance(area, dict):
+            transformed.append(area)
+            continue
+        next_area = transform_preview_area_by_homography(area, matrix)
+        if bool_from_payload(next_area.get("autoFit"), False):
+            next_area = autofit_preview_area_geometry(next_area)
+        transformed.append(next_area)
+    return transformed
+
+
+def transform_template_to_target_by_homography(template_data, matrix, target_width, target_height, transformed_areas=None):
+    transformed_template = copy.deepcopy(template_data)
+    transformed_template["pageDimensions"] = [int(target_width), int(target_height)]
+    area_lookup = {}
+    for area in transformed_areas or []:
+        if not isinstance(area, dict):
+            continue
+        for key in (area.get("blockName"), area.get("key"), area.get("label")):
+            text = str(key or "").strip()
+            if text:
+                area_lookup[text] = area
+    for block_name, block in (transformed_template.get("fieldBlocks") or {}).items():
+        if not isinstance(block, dict):
+            continue
+        if "origin" in block:
+            block["origin"] = transform_point_by_homography(block.get("origin"), matrix)
+        for key in ("box", "scanBox", "rect", "cropRect", "crop_rect"):
+            if key in block:
+                block[key] = transform_box_by_homography(block.get(key), matrix)
+        area = area_lookup.get(str(block_name))
+        if area:
+            if isinstance(area.get("origin"), (list, tuple)):
+                block["origin"] = [int(area["origin"][0]), int(area["origin"][1])]
+            for key in ("bubbleDimensions", "bubblesGap", "labelsGap"):
+                if area.get(key) is not None:
+                    block[key] = area[key]
+    return transformed_template
 
 
 def expand_field_label(label: str) -> list[str]:
@@ -368,6 +1201,46 @@ def image_to_base64(image) -> str:
     return base64.b64encode(buf.tobytes()).decode("utf-8")
 
 
+def decode_qr(crop, *, debug_name: str = "qr", save_debug: bool = True) -> tuple[str, str]:
+    debug_path = WORK_DIR / "qr_debug_last.jpg"
+    try:
+        shape = None if crop is None else tuple(int(v) for v in crop.shape)
+        print(f"[qr-detect] {debug_name} crop.shape={shape} debug_crop={debug_path}")
+        if save_debug and crop is not None and getattr(crop, "size", 0):
+            cv2.imwrite(str(debug_path), crop)
+    except Exception as exc:
+        print(f"[qr-detect] failed to save debug crop: {exc}")
+
+    if crop is None or not getattr(crop, "size", 0):
+        return "", "qr_empty_crop"
+
+    try:
+        detector = cv2.QRCodeDetector()
+        qr_text, _, _ = detector.detectAndDecode(crop)
+        qr_text = normalize_ocr_text(qr_text)
+        if qr_text:
+            return qr_text, "opencv_qr"
+    except Exception as exc:
+        print(f"[qr-detect] opencv error: {exc}")
+
+    try:
+        from pyzbar.pyzbar import decode as pyzbar_decode
+        decoded = pyzbar_decode(crop)
+        for item in decoded:
+            raw_data = getattr(item, "data", b"")
+            if isinstance(raw_data, bytes):
+                text = raw_data.decode("utf-8", errors="replace")
+            else:
+                text = str(raw_data)
+            text = normalize_ocr_text(text)
+            if text:
+                return text, "pyzbar_qr"
+        return "", "qr_not_detected"
+    except Exception as exc:
+        print(f"[qr-detect] pyzbar unavailable/error: {exc}")
+        return "", "pyzbar_unavailable"
+
+
 def load_ocr_areas() -> list[dict]:
     if not OCR_AREAS.exists():
         return []
@@ -417,6 +1290,10 @@ def make_field_labels_range(prefix: str, start: int, count: int) -> str:
     return f"{safe_prefix}{safe_start}..{safe_start + safe_count - 1}"
 
 
+def is_int_field_type(field_type: str) -> bool:
+    return str(field_type or "") in {"QTYPE_INT", "QTYPE_INT_FROM_1"}
+
+
 def bool_from_payload(value, default=False) -> bool:
     if isinstance(value, bool):
         return value
@@ -425,6 +1302,36 @@ def bool_from_payload(value, default=False) -> bool:
     if isinstance(value, str):
         return value.strip().lower() not in {"", "0", "false", "no", "off"}
     return bool(value)
+
+
+def autofit_geometry_from_box(area: dict, *, direction: str, field_type: str, physical_rows: int, physical_cols: int):
+    box = area.get("box") or []
+    if not isinstance(box, (list, tuple)) or len(box) != 4:
+        raise ValueError("autoFit=true cần box [x1,y1,x2,y2]")
+    bx1, by1, bx2, by2 = [int(v) for v in box]
+    box_w = max(1, bx2 - bx1)
+    box_h = max(1, by2 - by1)
+    rows = 10 if is_int_field_type(field_type) else max(1, int(physical_rows or 1))
+    cols = max(1, int(physical_cols or 1))
+    bubble_width = max(1, int(np.floor((box_w / cols) * 0.75)))
+    bubble_height = max(1, int(np.floor((box_h / rows) * 0.75)))
+    if direction == "vertical":
+        bubbles_gap = int(np.floor((box_h - bubble_height) / 9)) if is_int_field_type(field_type) else (
+            int(np.floor((box_h - bubble_height) / (rows - 1))) if rows > 1 else 0
+        )
+        labels_gap = int(np.floor((box_w - bubble_width) / (cols - 1))) if cols > 1 else 0
+    else:
+        bubbles_gap = int(np.floor((box_w - bubble_width) / (cols - 1))) if cols > 1 else 0
+        labels_gap = int(np.floor((box_h - bubble_height) / (rows - 1))) if rows > 1 else 0
+    return {
+        "origin": [bx1, by1],
+        "bubbleDimensions": [bubble_width, bubble_height],
+        "bubblesGap": max(0, bubbles_gap),
+        "labelsGap": max(0, labels_gap),
+        "physicalRows": rows,
+        "physicalCols": cols,
+        "box": [bx1, by1, bx2, by2],
+    }
 
 
 def cap_gap_to_axis(requested_gap: int, available: int, count: int, bubble_size: int) -> int:
@@ -560,7 +1467,7 @@ def block_geometry_size(
     return int(values_dimension), int(fields_dimension)
 
 
-def build_template_from_omr_areas(areas: list[dict], page_dimensions=DEFAULT_PAGE_SIZE, use_crop_on_markers: bool = True) -> dict:
+def build_template_from_omr_areas(areas: list[dict], page_dimensions=DEFAULT_PAGE_SIZE, use_crop_on_markers: bool = False) -> dict:
     page_w, page_h = page_dimensions
     template = {
         "pageDimensions": [int(page_w), int(page_h)],
@@ -620,6 +1527,8 @@ def build_template_from_omr_areas(areas: list[dict], page_dimensions=DEFAULT_PAG
             direction = "vertical" if direction == "vertical" else "horizontal"
 
         physical_rows = parse_positive_int(area.get("physicalRows"), semantic_preset.get("physicalRows", len(effective_bubble_values)) if semantic_preset else len(effective_bubble_values))
+        if semantic_enabled and is_int_field_type(field_type):
+            physical_rows = 10
         physical_cols = parse_positive_int(area.get("physicalCols"), semantic_preset.get("physicalCols", len(effective_bubble_values)) if semantic_preset else len(effective_bubble_values))
         expected_label_count = physical_cols if direction == "vertical" else physical_rows
         label_prefix = str(area.get("labelPrefix") or (semantic_preset or {}).get("labelPrefix") or "q").strip() or "q"
@@ -647,9 +1556,37 @@ def build_template_from_omr_areas(areas: list[dict], page_dimensions=DEFAULT_PAG
         for label in field_labels:
             used_field_labels.add(label)
 
-        bubbles_gap = parse_positive_int(area.get("bubblesGap"), 18)
-        labels_gap = parse_positive_int(area.get("labelsGap"), 21)
-        bubble_dimensions = parse_bubble_dimensions(area.get("bubbleDimensions"), template["bubbleDimensions"])
+        geometry_complete = (
+            isinstance(area.get("origin"), (list, tuple))
+            and len(area.get("origin") or []) >= 2
+            and isinstance(area.get("bubbleDimensions"), (list, tuple))
+            and len(area.get("bubbleDimensions") or []) >= 2
+            and area.get("bubblesGap") is not None
+            and area.get("labelsGap") is not None
+        )
+        if semantic_enabled and bool_from_payload(area.get("autoFit"), False) and not geometry_complete:
+            try:
+                fitted = autofit_geometry_from_box(
+                    area,
+                    direction=direction,
+                    field_type=field_type,
+                    physical_rows=physical_rows,
+                    physical_cols=physical_cols,
+                )
+            except Exception as exc:
+                errors.append(f"{key}: {exc}")
+                continue
+            origin = fitted["origin"]
+            x1, y1 = origin
+            physical_rows = fitted["physicalRows"]
+            physical_cols = fitted["physicalCols"]
+            bubbles_gap = fitted["bubblesGap"]
+            labels_gap = fitted["labelsGap"]
+            bubble_dimensions = fitted["bubbleDimensions"]
+        else:
+            bubbles_gap = parse_positive_int(area.get("bubblesGap"), 18)
+            labels_gap = parse_positive_int(area.get("labelsGap"), 21)
+            bubble_dimensions = parse_bubble_dimensions(area.get("bubbleDimensions"), template["bubbleDimensions"])
         block_w, block_h = block_geometry_size(
             direction=direction,
             bubble_dimensions=bubble_dimensions,
@@ -718,6 +1655,19 @@ def build_template_from_omr_areas(areas: list[dict], page_dimensions=DEFAULT_PAG
     return template
 
 
+def template_without_crop_on_markers(template: dict) -> dict:
+    if not isinstance(template, dict):
+        return {}
+    cleaned = json.loads(json.dumps(template))
+    cleaned["preProcessors"] = [
+        proc for proc in cleaned.get("preProcessors", [])
+        if str((proc or {}).get("name", "")) != "CropOnMarkers"
+    ]
+    cleaned["use_markers"] = False
+    cleaned["marker_type"] = ""
+    return cleaned
+
+
 def build_custom_config(payload: dict | None = None) -> dict:
     payload = payload or {}
     base_path = OMR_CORE / "config.json"
@@ -749,6 +1699,109 @@ def zero_padding_warnings(field_labels: list[str]) -> list[str]:
                 f'"{prefix}{int(start_raw)}..{prefix}{int(end_raw)}" (không giữ zero padding).'
             )
     return warnings
+
+
+NON_ANSWER_SEMANTIC_TYPES = {"SBD", "CCCD", "MA_DE", "CA_THI", "MADE", "SOBAODANH"}
+ANSWER_FIELD_TYPES = {
+    "QTYPE_MCQ4",
+    "QTYPE_MCQ5",
+    "QTYPE_MCQ4_RTL",
+    "QTYPE_MCQ5_RTL",
+    "QTYPE_TRUE_FALSE",
+    "QTYPE_YES_NO",
+}
+NON_ANSWER_FIELD_TYPES = {"QTYPE_INT", "QTYPE_INT_FROM_1"}
+
+
+def answer_label_for_key(field_key: str) -> str:
+    match = re.search(r"(\d+)$", str(field_key or ""))
+    if match:
+        return f"Câu {int(match.group(1))}"
+    return str(field_key or "")
+
+
+def template_block_options(block: dict) -> list[str]:
+    field_type = str(block.get("fieldType", "") or "").strip()
+    if field_type in FIELD_TYPE_VALUES:
+        return list(FIELD_TYPE_VALUES[field_type])
+    bubble_values = block.get("bubbleValues") or []
+    if isinstance(bubble_values, str):
+        bubble_values = [item.strip() for item in re.split(r"[,;]", bubble_values) if item.strip()]
+    if isinstance(bubble_values, (list, tuple)):
+        return [str(item) for item in bubble_values if str(item) != ""]
+    return []
+
+
+def expand_template_field_labels(field_labels) -> list[str]:
+    labels = []
+    for raw_label in parse_field_labels_raw(field_labels):
+        labels.extend(expand_field_label(raw_label))
+    return labels
+
+
+def build_area_answer_lookup(areas) -> dict[str, dict]:
+    lookup = {}
+    if not isinstance(areas, list):
+        return lookup
+    for area in areas:
+        if not isinstance(area, dict):
+            continue
+        for key in (area.get("blockName"), area.get("key"), area.get("label")):
+            text = str(key or "").strip()
+            if text:
+                lookup[text] = area
+                lookup[text.lower()] = area
+    return lookup
+
+
+def should_include_answer_block(block_name: str, block: dict, area: dict | None) -> bool:
+    semantic_type = str((area or {}).get("semanticType", "") or "").strip().upper()
+    block_key = str(block_name or "").strip().upper()
+    if semantic_type in NON_ANSWER_SEMANTIC_TYPES or block_key in NON_ANSWER_SEMANTIC_TYPES:
+        return False
+
+    if area:
+        if "includeInAnswerKey" in area:
+            return bool(area.get("includeInAnswerKey"))
+        if "excludeFromAnswerKey" in area:
+            return not bool(area.get("excludeFromAnswerKey"))
+
+    field_type = str(block.get("fieldType", "") or "").strip()
+    if field_type in NON_ANSWER_FIELD_TYPES:
+        return False
+    if field_type in ANSWER_FIELD_TYPES:
+        return True
+    return bool(template_block_options(block))
+
+
+def extract_answer_fields_from_template(template: dict, areas=None) -> list[dict]:
+    """Return custom-form answer fields without touching legacy VJU answer flow."""
+    if not isinstance(template, dict):
+        return []
+    field_blocks = template.get("fieldBlocks") or {}
+    if not isinstance(field_blocks, dict):
+        return []
+
+    area_by_key = build_area_answer_lookup(areas)
+    answer_fields = []
+    for block_name, block in field_blocks.items():
+        if not isinstance(block, dict):
+            continue
+        area = area_by_key.get(str(block_name)) or area_by_key.get(str(block_name).lower())
+        if not should_include_answer_block(block_name, block, area):
+            continue
+        labels = expand_template_field_labels(block.get("fieldLabels"))
+        options = template_block_options(block)
+        if not labels or not options:
+            continue
+        for field_key in labels:
+            answer_fields.append({
+                "key": field_key,
+                "label": answer_label_for_key(field_key),
+                "blockName": str(block_name),
+                "options": options,
+            })
+    return answer_fields
 
 
 def build_preview_field_block(area: dict) -> tuple[str, dict, list[str]]:
@@ -1227,6 +2280,103 @@ def run_easy_ocr(crop, lang: str = "vi") -> tuple[str, str]:
     return postprocess_vietnamese_ocr(best_text), "easyocr_vi" if not had_error or best_text else "easyocr_error"
 
 
+def prepare_fast_ocr_variants(crop):
+    try:
+        h, w = crop.shape[:2]
+    except Exception:
+        return [crop]
+
+    fast_crop = crop
+    if w > 600:
+        scale = 600 / float(w)
+        fast_crop = cv2.resize(
+            crop,
+            (600, max(1, int(round(h * scale)))),
+            interpolation=cv2.INTER_AREA,
+        )
+
+    h, w = fast_crop.shape[:2]
+    if w >= 300 or h >= 300:
+        return [fast_crop]
+    return prepare_ocr_variants(fast_crop)[:1]
+
+
+def run_paddle_ocr_fast(crop, lang: str = "vi") -> tuple[str, str]:
+    ocr = get_paddle_ocr(lang)
+    if ocr is None:
+        return "", "paddleocr_not_installed"
+
+    best_text = ""
+    best_score = -100000
+    had_error = False
+    for variant in prepare_fast_ocr_variants(crop):
+        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tmp:
+            tmp_path = tmp.name
+        try:
+            cv2.imwrite(tmp_path, variant)
+            raw_result = ocr.predict(tmp_path) if hasattr(ocr, "predict") else ocr.ocr(tmp_path, cls=False)
+            text = parse_paddle_result(raw_result)
+            score = ocr_text_quality(text)
+            if score > best_score:
+                best_text = text
+                best_score = score
+        except Exception as e:
+            had_error = True
+            import sys
+            print(f"[OCR FAST ERROR] {e}", file=sys.stderr)
+        finally:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+    return postprocess_vietnamese_ocr(best_text), "paddleocr_fast" if not had_error or best_text else "paddleocr_fast_error"
+
+
+def run_easy_ocr_fast(crop, lang: str = "vi") -> tuple[str, str]:
+    reader = get_easy_ocr(lang)
+    if reader is None:
+        return "", "easyocr_not_installed"
+
+    best_text = ""
+    best_score = -100000
+    had_error = False
+    for variant in prepare_fast_ocr_variants(crop):
+        try:
+            raw = reader.readtext(variant, detail=0, paragraph=True)
+            text = normalize_ocr_text(" ".join(str(item) for item in raw if str(item).strip()))
+            score = ocr_text_quality(text)
+            if score > best_score:
+                best_text = text
+                best_score = score
+        except Exception as e:
+            had_error = True
+            import sys
+            print(f"[EasyOCR FAST ERROR] {e}", file=sys.stderr)
+    return postprocess_vietnamese_ocr(best_text), "easyocr_fast" if not had_error or best_text else "easyocr_fast_error"
+
+
+def run_fast_ocr(crop, lang: str = "vi") -> tuple[str, str]:
+    import time
+
+    t0 = time.time()
+    provider = "ocr_unavailable"
+    try:
+        cache_key = "vi_en" if (lang or "vi") == "vi" else (lang or "vi")
+        if EASYOCR_CACHE.get(cache_key) is not None:
+            text, provider = run_easy_ocr_fast(crop, lang)
+            return text, provider
+        text, provider = run_paddle_ocr_fast(crop, lang)
+        if text or provider not in {"paddleocr_not_installed", "paddleocr_fast_error"}:
+            return text, provider
+        text, provider = run_easy_ocr_fast(crop, lang)
+        return text, provider
+    finally:
+        try:
+            print(f"[OCR timing] crop size: {crop.shape}, provider: {provider}, time: {time.time()-t0:.2f}s")
+        except Exception:
+            pass
+
+
 def run_best_ocr(crop, lang: str = "vi") -> tuple[str, str]:
     candidates = [
         run_easy_ocr(crop, lang),
@@ -1325,7 +2475,7 @@ def is_identifier_area(area: dict) -> bool:
     return any(term in text for term in terms)
 
 
-def extract_ocr_and_qr(image_path: Path, areas: list[dict] | None = None) -> dict:
+def extract_ocr_and_qr(image_path: Path, areas: list[dict] | None = None, page_dimensions: tuple[int, int] | None = None) -> dict:
     if not image_path.exists():
         return {}
 
@@ -1338,8 +2488,22 @@ def extract_ocr_and_qr(image_path: Path, areas: list[dict] | None = None) -> dic
     if image is None:
         return {}
 
-    page_w, page_h = 1000, 1414
-    resized = cv2.resize(image, (page_w, page_h))
+    img_h, img_w = image.shape[:2]
+    max_box_x, max_box_y = img_w, img_h
+    for area in (areas if areas is not None else load_ocr_areas()):
+        box = area.get("box", []) if isinstance(area, dict) else []
+        if isinstance(box, (list, tuple)) and len(box) == 4:
+            try:
+                max_box_x = max(max_box_x, int(box[2]))
+                max_box_y = max(max_box_y, int(box[3]))
+            except (TypeError, ValueError):
+                pass
+    if page_dimensions and page_dimensions[0] > 0 and page_dimensions[1] > 0:
+        page_w, page_h = int(page_dimensions[0]), int(page_dimensions[1])
+    else:
+        page_w, page_h = max_box_x, max_box_y
+    scale_x = img_w / max(1, page_w)
+    scale_y = img_h / max(1, page_h)
     # ── FIX: Xoá 2 dòng tạo gray nhưng không dùng (bug cũ) ──────────────────
     # gray = cv2.cvtColor(resized, cv2.COLOR_BGR2GRAY)       ← đã xoá
     # gray = cv2.threshold(gray, 0, 255, ...)[1]             ← đã xoá
@@ -1357,7 +2521,24 @@ def extract_ocr_and_qr(image_path: Path, areas: list[dict] | None = None) -> dic
         if not key or len(box) != 4:
             continue
         x1, y1, x2, y2 = [int(v) for v in box]
-        crop = resized[max(0, y1):min(page_h, y2), max(0, x1):min(page_w, x2)]
+        crop_rect = [
+            max(0, min(img_w, int(round(x1 * scale_x)))),
+            max(0, min(img_h, int(round(y1 * scale_y)))),
+            max(0, min(img_w, int(round(x2 * scale_x)))),
+            max(0, min(img_h, int(round(y2 * scale_y)))),
+        ]
+        print(
+            "[ocr-extract-crop]",
+            {
+                "area_key": key,
+                "area_type": area_type,
+                "area_box": box,
+                "page_dimensions": [page_w, page_h],
+                "image_size": [img_w, img_h],
+                "crop_rect": crop_rect,
+            },
+        )
+        crop = image[crop_rect[1]:crop_rect[3], crop_rect[0]:crop_rect[2]]
         if crop.size == 0:
             continue
 
@@ -1367,23 +2548,13 @@ def extract_ocr_and_qr(image_path: Path, areas: list[dict] | None = None) -> dic
             result[key] = text
             providers.add(provider)
         elif area_type == "qr":
-            try:
-                detector = cv2.QRCodeDetector()
-                qr_text, _, _ = detector.detectAndDecode(crop)
-                result[key] = normalize_ocr_text(qr_text)
-                providers.add("opencv_qr")
-            except Exception:
-                result[key] = ""
-                providers.add("opencv_qr_error")
+            qr_text, provider = decode_qr(crop, debug_name=str(key))
+            result[key] = qr_text
+            providers.add(provider)
 
-    try:
-        detector = cv2.QRCodeDetector()
-        qr_text, _, _ = detector.detectAndDecode(resized)
-        result["qr_data"] = normalize_ocr_text(qr_text)
-        providers.add("opencv_qr")
-    except Exception:
-        result["qr_data"] = ""
-        providers.add("opencv_qr_error")
+    qr_text, provider = decode_qr(image, debug_name="full_page", save_debug=False)
+    result["qr_data"] = qr_text
+    providers.add(provider)
 
     if providers:
         result["ocr_provider"] = ", ".join(sorted(providers))
@@ -1405,7 +2576,7 @@ def read_template_image(image_path: Path, target_size=DEFAULT_PAGE_SIZE):
     return cv2.resize(image, (page_w, page_h)), cv2
 
 
-def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SIZE) -> dict:
+def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SIZE, fast: bool = False) -> dict:
     resized, cv2 = read_template_image(image_path, target_size)
     if resized is None:
         return {"text": "", "provider": "image_read_error"}
@@ -1435,7 +2606,7 @@ def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SI
 
     if area_type in ("ocr", "open_question"):
         prepared = prepare_ocr_variants(crop)[0]
-        text, provider = run_best_ocr(crop, area.get("lang", "vi"))
+        text, provider = run_fast_ocr(crop, area.get("lang", "vi")) if fast else run_best_ocr(crop, area.get("lang", "vi"))
         text = clean_area_ocr_text(area, text)
         return {
             "key": key,
@@ -1455,13 +2626,11 @@ def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SI
         }
 
     if area_type == "qr":
-        try:
-            detector = cv2.QRCodeDetector()
-            qr_text, _, _ = detector.detectAndDecode(crop)
-            return {
-                "key": key,
-                "text": normalize_ocr_text(qr_text),
-            "provider": "opencv_qr",
+        qr_text, provider = decode_qr(crop, debug_name=str(key))
+        return {
+            "key": key,
+            "text": qr_text,
+            "provider": provider,
             "crop_image": image_to_base64(crop),
             "debug": {
                 "area_key": key,
@@ -1473,8 +2642,6 @@ def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SI
                 "resized_height": resized.shape[0],
             },
         }
-        except Exception:
-            return {"key": key, "text": "", "provider": "opencv_qr_error"}
 
     return {"key": key, "text": "", "provider": "unsupported_area_type"}
 
@@ -1538,6 +2705,10 @@ async def grade_papers(
         selected_template_data = None
         custom_use_markers = False
         custom_areas = []
+        runtime_page_dimensions = None
+        runtime_homography_matrix = None
+        homography_template_source = None
+        homography_areas_source = None
         if template_mode == "custom":
             form_id = safe_form_id(custom_form_id)
             candidate = CUSTOM_FORMS / f"{form_id}.template.json"
@@ -1545,16 +2716,30 @@ async def grade_papers(
             calib_path = CUSTOM_FORMS / f"{form_id}.calibration.json"
             meta_path = CUSTOM_FORMS / f"{form_id}.meta.json"
             custom_areas_path = CUSTOM_FORMS / f"{form_id}.areas.json"
-            custom_use_markers = True
+            meta_data = {}
+            calib_data = None
+            calibration_target_size = None
+            anchor_pts = None
             if meta_path.exists():
                 try:
                     meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
-                    if "use_markers" in meta_data:
-                        custom_use_markers = bool(meta_data.get("use_markers"))
+                    custom_use_markers = bool(
+                        meta_data.get("useCropOnMarkers")
+                        or meta_data.get("use_crop_on_markers")
+                    )
                 except Exception:
-                    custom_use_markers = True
+                    custom_use_markers = False
             if calib_path.exists():
                 custom_use_markers = False
+                try:
+                    calib_data = json.loads(calib_path.read_text())
+                    calibration_target_size = get_target_size(calib_data)
+                    anchor_pts = calib_data.get("anchor_points")
+                except Exception as calib_read_err:
+                    print(f"[grade] Calibration read failed: {calib_read_err}")
+                    calib_data = None
+                    calibration_target_size = None
+                    anchor_pts = None
             if not candidate.exists():
                 raise HTTPException(404, f"Không tìm thấy mẫu phiếu khác: {form_id}")
             selected_template = candidate
@@ -1564,6 +2749,30 @@ async def grade_papers(
                 selected_template_data = json.loads(selected_template.read_text(encoding="utf-8"))
             except Exception as e:
                 raise HTTPException(400, f"Template custom không đọc được: {e}")
+            config_data_for_debug = {}
+            try:
+                config_data_for_debug = json.loads(selected_config.read_text(encoding="utf-8"))
+            except Exception as config_debug_err:
+                print(f"[grade-debug-custom] cannot read config for debug: {config_debug_err}")
+            print(
+                "[grade-debug-custom]",
+                {
+                    "form_id": form_id,
+                    "template_pageDimensions": selected_template_data.get("pageDimensions"),
+                    "config_processing_size": [
+                        (config_data_for_debug.get("dimensions") or {}).get("processing_width"),
+                        (config_data_for_debug.get("dimensions") or {}).get("processing_height"),
+                    ],
+                    "config_display_size": [
+                        (config_data_for_debug.get("dimensions") or {}).get("display_width"),
+                        (config_data_for_debug.get("dimensions") or {}).get("display_height"),
+                    ],
+                    "template_path": str(selected_template),
+                    "config_path": str(selected_config),
+                },
+            )
+            if not custom_use_markers:
+                selected_template_data = template_without_crop_on_markers(selected_template_data)
             if not selected_template_data.get("fieldBlocks"):
                 raise HTTPException(400, f"Mẫu phiếu '{form_id}' không có fieldBlocks. Hãy cấu hình vùng trong Form Builder.")
             if custom_areas_path.exists():
@@ -1572,28 +2781,157 @@ async def grade_papers(
                     custom_areas = loaded_custom_areas if isinstance(loaded_custom_areas, list) else []
                 except Exception:
                     custom_areas = []
+            homography_template_source = copy.deepcopy(selected_template_data)
+            homography_areas_source = copy.deepcopy(custom_areas)
+            if calibration_target_size:
+                first_before = None
+                field_blocks_before = selected_template_data.get("fieldBlocks") or {}
+                if field_blocks_before:
+                    first_key_before = next(iter(field_blocks_before))
+                    first_before = {first_key_before: field_blocks_before.get(first_key_before)}
+                builder_width, builder_height, builder_source = _builder_size_from_data(
+                    meta_data,
+                    custom_areas,
+                    selected_template_data,
+                )
+                target_width, target_height = calibration_target_size
+                selected_template_data, scale_info = scale_template_to_target(
+                    selected_template_data,
+                    target_width,
+                    target_height,
+                    builder_width=builder_width,
+                    builder_height=builder_height,
+                )
+                first_after = None
+                field_blocks_after = selected_template_data.get("fieldBlocks") or {}
+                if field_blocks_after:
+                    first_key_after = next(iter(field_blocks_after))
+                    first_after = {first_key_after: field_blocks_after.get(first_key_after)}
+                print(f"[custom-scale] original pageDimensions: {scale_info['original_page_dimensions']}")
+                print(f"[custom-scale] calibration target_size: {scale_info['target_size']}")
+                print(f"[custom-scale] builder size: {scale_info['builder_size']} source={builder_source}")
+                print(f"[custom-scale] scale_x/scale_y: {scale_info['scale_x']:.8f}/{scale_info['scale_y']:.8f}")
+                print(f"[custom-scale] scaled pageDimensions: {scale_info['scaled_page_dimensions']}")
+                print(f"[custom-scale] first fieldBlock before: {first_before}")
+                print(f"[custom-scale] first fieldBlock after: {first_after}")
+                runtime_page_dimensions = (target_width, target_height)
+                if custom_areas:
+                    first_area_before = copy.deepcopy(custom_areas[0])
+                    custom_areas, area_scale_info = scale_areas_to_target(
+                        custom_areas,
+                        target_width,
+                        target_height,
+                        builder_width=builder_width,
+                        builder_height=builder_height,
+                    )
+                    first_area_after = custom_areas[0] if custom_areas else None
+                    print(f"[custom-area-scale] original page_dimensions: {area_scale_info['original_page_dimensions']}")
+                    print(f"[custom-area-scale] runtime page_dimensions: {area_scale_info['runtime_page_dimensions']}")
+                    print(f"[custom-area-scale] first area before: {first_area_before}")
+                    print(f"[custom-area-scale] first area after: {first_area_after}")
             print(f"[grade] Using custom template: {selected_template}")
             print(f"[grade] Using custom config: {selected_config}")
             
             # --- Tích hợp Warp Perspective nếu có Calibration ---
-            if calib_path.exists():
+            if calib_path.exists() and calib_data:
                 try:
-                    calib = json.loads(calib_path.read_text())
-                    anchor_pts = calib.get("anchor_points")
-                    target_size = get_target_size(calib)
+                    target_size = calibration_target_size or get_target_size(calib_data)
                     if anchor_pts and len(anchor_pts) == 4:
                         print(f"[grade] Applying Warp Perspective for {len(saved_inputs)} images using anchors from {form_id}")
+                        print(
+                            "[grade-debug-custom-calibration]",
+                            {
+                                "form_id": form_id,
+                                "target_size": list(target_size),
+                                "anchor_points": anchor_pts,
+                            },
+                        )
                         for img_p in saved_inputs:
-                            warp_image_with_anchor(img_p, anchor_pts, target_size=target_size)
+                            before_img = cv2.imread(str(img_p))
+                            before_size = None if before_img is None else [int(before_img.shape[1]), int(before_img.shape[0])]
+                            warped_img, warp_matrix = warp_image_with_anchor(
+                                img_p,
+                                anchor_pts,
+                                target_size=target_size,
+                                return_matrix=True,
+                            )
+                            if runtime_homography_matrix is None and warp_matrix is not None:
+                                runtime_homography_matrix = warp_matrix
+                            after_size = None if warped_img is None else [int(warped_img.shape[1]), int(warped_img.shape[0])]
+                            if warped_img is not None:
+                                cv2.imwrite(str(WORK_DIR / "debug_warped.jpg"), warped_img)
+                            print(
+                                "[grade-debug-custom-warp]",
+                                {
+                                    "file": str(img_p),
+                                    "before_size": before_size,
+                                    "after_size": after_size,
+                                    "debug_warped": str(WORK_DIR / "debug_warped.jpg"),
+                                    "has_matrix": warp_matrix is not None,
+                                },
+                            )
+                        if len(saved_inputs) > 1:
+                            print(
+                                "[custom-homography] multi-image warning: current patch assumes same calibration geometry for all images; using first image matrix for runtime template/areas"
+                            )
                 except Exception as calib_err:
                     print(f"[grade] Calibration warp failed: {calib_err}")
+            if calibration_target_size:
+                target_width, target_height = calibration_target_size
+                first_fb_before = None
+                first_fb_after = None
+                first_area_before = copy.deepcopy((homography_areas_source or [None])[0]) if homography_areas_source else None
+                first_area_after = None
+                source_blocks = (homography_template_source or {}).get("fieldBlocks") or {}
+                if source_blocks:
+                    first_key = next(iter(source_blocks))
+                    first_fb_before = {first_key: source_blocks.get(first_key)}
+                print(f"[custom-homography] using matrix {runtime_homography_matrix is not None}")
+                print(f"[custom-homography] target_size {[target_width, target_height]}")
+                if runtime_homography_matrix is not None:
+                    custom_areas = transform_runtime_areas_by_homography(
+                        homography_areas_source or custom_areas,
+                        runtime_homography_matrix,
+                    )
+                    selected_template_data = transform_template_to_target_by_homography(
+                        homography_template_source or selected_template_data,
+                        runtime_homography_matrix,
+                        target_width,
+                        target_height,
+                        transformed_areas=custom_areas,
+                    )
+                    runtime_page_dimensions = (target_width, target_height)
+                    first_area_after = custom_areas[0] if custom_areas else None
+                    after_blocks = selected_template_data.get("fieldBlocks") or {}
+                    if after_blocks:
+                        first_key_after = next(iter(after_blocks))
+                        first_fb_after = {first_key_after: after_blocks.get(first_key_after)}
+                else:
+                    after_blocks = selected_template_data.get("fieldBlocks") or {}
+                    if after_blocks:
+                        first_key_after = next(iter(after_blocks))
+                        first_fb_after = {first_key_after: after_blocks.get(first_key_after)}
+                    first_area_after = custom_areas[0] if custom_areas else None
+                print(f"[custom-homography] first fieldBlock before: {first_fb_before}")
+                print(f"[custom-homography] first fieldBlock after: {first_fb_after}")
+                print(f"[custom-homography] first area before: {first_area_before}")
+                print(f"[custom-homography] first area after: {first_area_after}")
         else:
             print(f"[grade] Using default VJU template: {selected_template}")
         shutil.copy(selected_config, input_dir / "config.json")
         marker_src = OMR_CORE / "omr_marker.jpg"
         if marker_src.exists():
             shutil.copy(marker_src, input_dir / "omr_marker.jpg")
-        shutil.copy(selected_template, input_dir / "template.json")
+        if template_mode == "custom" and selected_template_data:
+            job_template_path = input_dir / "template.json"
+            job_template_path.write_text(
+                json.dumps(selected_template_data, indent=2, ensure_ascii=False),
+                encoding="utf-8",
+            )
+            print(f"[custom-scale] final job template path: {job_template_path}")
+            print(f"[custom-scale] final preProcessors: {selected_template_data.get('preProcessors')}")
+        else:
+            shutil.copy(selected_template, input_dir / "template.json")
         if template_mode == "custom" and selected_template_data and saved_inputs:
             try:
                 overlay_source = cv2.imread(str(saved_inputs[0]))
@@ -1702,7 +3040,11 @@ async def grade_papers(
                 output_path = row.get("output_path", "")
                 original_path = input_dir / row.get("file_id", "")
                 if custom_areas:
-                    row.update(extract_ocr_and_qr(original_path, areas=custom_areas))
+                    row.update(extract_ocr_and_qr(
+                        original_path,
+                        areas=custom_areas,
+                        page_dimensions=runtime_page_dimensions,
+                    ))
                 persisted_rows.append(dict(row))
                 display_row = dict(row)
                 display_row["checked_image"] = read_image_as_base64(output_path)
@@ -2012,7 +3354,11 @@ def update_template_from_areas(payload: dict = Body(...)):
     target_size = get_target_size(payload)
     page_w, page_h = target_size
     normalized = bool(payload.get("normalized") or payload.get("calibrated"))
-    use_markers = bool(payload.get("use_markers", True))
+    use_markers = bool(
+        payload.get("useCropOnMarkers")
+        or payload.get("use_crop_on_markers")
+        or False
+    )
     normalization_mode = str(payload.get("normalization_mode") or ("marker" if use_markers else "manual"))
     if not isinstance(areas, list):
         raise HTTPException(400, "areas không hợp lệ")
@@ -2058,11 +3404,14 @@ def update_template_from_areas(payload: dict = Body(...)):
         "normalized": normalized,
         "calibrated": normalized,
         "use_markers": use_markers,
+        "useCropOnMarkers": use_markers,
+        "use_crop_on_markers": use_markers,
         "marker_type": "square" if use_markers else "",
         "normalization_mode": normalization_mode,
         "template_path": str(template_path),
         "config_path": str(config_path),
     }, indent=2, ensure_ascii=False), encoding="utf-8")
+    answer_fields = extract_answer_fields_from_template(template, areas)
     return {
         "status": "ok",
         "form_id": form_id,
@@ -2070,6 +3419,7 @@ def update_template_from_areas(payload: dict = Body(...)):
         "template": template,
         "config": custom_config,
         "areas": areas,
+        "answerFields": answer_fields,
     }
 
 
@@ -2079,13 +3429,44 @@ def list_custom_forms():
     for template_path in sorted(CUSTOM_FORMS.glob("*.template.json")):
         form_id = template_path.name.replace(".template.json", "")
         meta_path = CUSTOM_FORMS / f"{form_id}.meta.json"
+        areas_path = CUSTOM_FORMS / f"{form_id}.areas.json"
+        calib_path = CUSTOM_FORMS / f"{form_id}.calibration.json"
         name = form_id
+        meta = {}
         if meta_path.exists():
             try:
-                name = json.loads(meta_path.read_text(encoding="utf-8")).get("name", form_id)
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                name = meta.get("name", form_id)
             except Exception:
                 name = form_id
-        forms.append({"id": form_id, "name": name})
+                meta = {}
+        area_count = 0
+        if areas_path.exists():
+            try:
+                areas_data = json.loads(areas_path.read_text(encoding="utf-8"))
+                area_count = len(areas_data) if isinstance(areas_data, list) else 0
+            except Exception:
+                area_count = 0
+        related_paths = [
+            template_path,
+            areas_path,
+            meta_path,
+            CUSTOM_FORMS / f"{form_id}.config.json",
+            calib_path,
+        ]
+        existing_paths = [p for p in related_paths if p.exists()]
+        updated_at = None
+        if existing_paths:
+            updated_at = datetime.fromtimestamp(max(p.stat().st_mtime for p in existing_paths)).isoformat(timespec="seconds")
+        forms.append({
+            "id": form_id,
+            "name": name,
+            "area_count": area_count,
+            "has_calibration": calib_path.exists(),
+            "updated_at": updated_at,
+            "target_width": meta.get("target_width"),
+            "target_height": meta.get("target_height"),
+        })
     return {"forms": forms}
 
 
@@ -2094,6 +3475,9 @@ def get_custom_form(form_id: str):
     cleaned_id = safe_form_id(form_id)
     areas_path = CUSTOM_FORMS / f"{cleaned_id}.areas.json"
     template_path = CUSTOM_FORMS / f"{cleaned_id}.template.json"
+    meta_path = CUSTOM_FORMS / f"{cleaned_id}.meta.json"
+    config_path = CUSTOM_FORMS / f"{cleaned_id}.config.json"
+    calib_path = CUSTOM_FORMS / f"{cleaned_id}.calibration.json"
     if not template_path.exists():
         raise HTTPException(404, "Không tìm thấy mẫu phiếu")
     areas = []
@@ -2107,7 +3491,110 @@ def get_custom_form(form_id: str):
         template = json.loads(template_path.read_text(encoding="utf-8"))
     except Exception:
         template = {}
-    return {"id": cleaned_id, "areas": areas, "template": template}
+    meta = {}
+    config = {}
+    calibration = {}
+    if meta_path.exists():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception:
+            meta = {}
+    if config_path.exists():
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except Exception:
+            config = {}
+    if calib_path.exists():
+        try:
+            calibration = json.loads(calib_path.read_text(encoding="utf-8"))
+        except Exception:
+            calibration = {}
+    answer_fields = extract_answer_fields_from_template(template, areas)
+    return {
+        "id": cleaned_id,
+        "name": meta.get("name", cleaned_id),
+        "areas": areas,
+        "template": template,
+        "answerFields": answer_fields,
+        "meta": meta,
+        "config": config,
+        "calibration": calibration,
+    }
+
+
+@app.put("/custom-forms/{form_id}")
+def rename_custom_form(form_id: str, payload: dict = Body(...)):
+    cleaned_id = safe_form_id(form_id)
+    template_path = CUSTOM_FORMS / f"{cleaned_id}.template.json"
+    meta_path = CUSTOM_FORMS / f"{cleaned_id}.meta.json"
+    if not template_path.exists():
+        raise HTTPException(404, "Không tìm thấy mẫu phiếu")
+    new_name = str(payload.get("name", "")).strip()
+    if not new_name:
+        raise HTTPException(400, "Tên mẫu phiếu không được để trống")
+    meta = {"id": cleaned_id}
+    if meta_path.exists():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                meta.update(existing)
+        except Exception:
+            pass
+    meta["id"] = cleaned_id
+    meta["name"] = new_name
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"status": "ok", "id": cleaned_id, "name": new_name, "meta": meta}
+
+
+@app.delete("/custom-forms/{form_id}")
+def delete_custom_form(form_id: str):
+    cleaned_id = safe_form_id(form_id)
+    related_paths = [
+        CUSTOM_FORMS / f"{cleaned_id}.template.json",
+        CUSTOM_FORMS / f"{cleaned_id}.areas.json",
+        CUSTOM_FORMS / f"{cleaned_id}.meta.json",
+        CUSTOM_FORMS / f"{cleaned_id}.config.json",
+        CUSTOM_FORMS / f"{cleaned_id}.calibration.json",
+    ]
+    if not any(p.exists() for p in related_paths):
+        raise HTTPException(404, "Không tìm thấy mẫu phiếu để xóa")
+    deleted = []
+    for path in related_paths:
+        if path.exists():
+            path.unlink()
+            deleted.append(path.name)
+    return {"status": "ok", "id": cleaned_id, "deleted": deleted}
+
+
+@app.post("/custom-forms/{form_id}/duplicate")
+def duplicate_custom_form(form_id: str):
+    cleaned_id = safe_form_id(form_id)
+    template_path = CUSTOM_FORMS / f"{cleaned_id}.template.json"
+    if not template_path.exists():
+        raise HTTPException(404, "Không tìm thấy mẫu phiếu để nhân bản")
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    new_id = safe_form_id(f"{cleaned_id}_copy_{timestamp}")
+    suffixes = [".template.json", ".areas.json", ".meta.json", ".config.json", ".calibration.json"]
+    copied = []
+    for suffix in suffixes:
+        src = CUSTOM_FORMS / f"{cleaned_id}{suffix}"
+        dst = CUSTOM_FORMS / f"{new_id}{suffix}"
+        if src.exists():
+            shutil.copy2(src, dst)
+            copied.append(dst.name)
+    meta_path = CUSTOM_FORMS / f"{new_id}.meta.json"
+    meta = {"id": new_id, "name": new_id}
+    if meta_path.exists():
+        try:
+            existing = json.loads(meta_path.read_text(encoding="utf-8"))
+            if isinstance(existing, dict):
+                meta.update(existing)
+        except Exception:
+            pass
+    meta["id"] = new_id
+    meta["name"] = f"{meta.get('name') or cleaned_id} Copy"
+    meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+    return get_custom_form(new_id) | {"status": "ok", "form_id": new_id, "copied": copied}
 
 
 @app.get("/debug/template/{form_id}")
@@ -2141,6 +3628,7 @@ async def test_ocr_area(
     area: str = Form(...),
     page_width: int = Form(1000),
     page_height: int = Form(1414),
+    fast: bool = Form(False),
 ):
     try:
         area_data = json.loads(area)
@@ -2157,13 +3645,14 @@ async def test_ocr_area(
             "area_key": area_data.get("key"),
             "area_type": area_data.get("type"),
             "area_box": area_data.get("box"),
+            "fast": fast,
             "image_size_after_decode": decoded_shape,
             "target_size": list(target_size),
         },
     )
 
     try:
-        return extract_area_value(tmp_path, area_data, target_size)
+        return extract_area_value(tmp_path, area_data, target_size, fast=fast)
     finally:
         try:
             tmp_path.unlink()
@@ -2175,6 +3664,8 @@ async def test_ocr_area(
 async def extract_uploaded_ocr(
     images: list[UploadFile] = File(...),
     areas: str = Form("[]"),
+    page_width: int = Form(0),
+    page_height: int = Form(0),
 ):
     try:
         area_data = json.loads(areas)
@@ -2184,11 +3675,12 @@ async def extract_uploaded_ocr(
         raise HTTPException(400, "areas phải là danh sách")
 
     rows = []
+    page_dimensions = get_target_size({"target_width": page_width, "target_height": page_height}) if page_width and page_height else None
     for image in images:
         tmp_path = write_upload_to_image_temp(await image.read(), image.filename)
         try:
             row = {"file_id": image.filename or tmp_path.name}
-            row.update(extract_ocr_and_qr(tmp_path, area_data))
+            row.update(extract_ocr_and_qr(tmp_path, area_data, page_dimensions=page_dimensions))
             rows.append(row)
         finally:
             try:
@@ -2210,11 +3702,19 @@ def calibrate_anchor(payload: dict = Body(...)):
     try:
         nparr = np.frombuffer(base64.b64decode(image_data.split(",")[-1]), np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
-        warped = warp_image_with_anchor(img, points, target_size=target_size)
+        source_img, matrix, source_points, target_points = build_anchor_warp_geometry(
+            img,
+            points,
+            target_size=target_size,
+        )
+        warped = None if source_img is None else cv2.warpPerspective(source_img, matrix, target_size)
         if warped is None: raise HTTPException(500, "Không thể warp ảnh")
         _, buffer = cv2.imencode(".jpg", warped)
         return {
             "warped_image": base64.b64encode(buffer).decode("utf-8"),
+            "homography_matrix": matrix.tolist(),
+            "source_points": source_points.tolist(),
+            "target_points": target_points.tolist(),
             "target_width": target_width,
             "target_height": target_height,
             "coordinate_space": f"canonical_{target_width}x{target_height}",
@@ -2273,19 +3773,101 @@ def marker_normalize_preview(payload: dict = Body(...)):
 def calibrate_preview_grid(payload: dict = Body(...)):
     image_data = payload.get("image")
     area = payload.get("area")
+    homography_matrix = payload.get("homography_matrix")
     target_size = get_target_size(payload)
     if not image_data or not area: raise HTTPException(400, "Thiếu dữ liệu")
     try:
         nparr = np.frombuffer(base64.b64decode(image_data.split(",")[-1]), np.uint8)
         img = cv2.imdecode(nparr, cv2.IMREAD_COLOR)
+        if img is None:
+            raise ValueError("Không decode được ảnh preview")
+        target_width, target_height = target_size
+        print(
+            "[preview-grid-debug]",
+            {
+                "payload_keys": sorted(payload.keys()),
+                "area": area,
+                "image_size": [int(img.shape[1]), int(img.shape[0])],
+                "target_size": [target_width, target_height],
+            },
+        )
         img = cv2.resize(img, target_size)
-        temp_template = build_template_from_omr_areas([area], target_size)
+        using_homography = isinstance(homography_matrix, (list, tuple))
+        print(f"[preview-grid-homography] using matrix {using_homography}")
+        print(f"[preview-grid-homography] area before: {area}")
+        if using_homography:
+            scaled_area = transform_preview_area_by_homography(area, homography_matrix)
+            area_scale_info = {
+                "original_page_dimensions": ["homography"],
+                "runtime_page_dimensions": [target_width, target_height],
+                "builder_source": "homography_matrix",
+            }
+        else:
+            scaled_area, area_scale_info = scale_preview_area_to_target(
+                area,
+                payload,
+                target_width,
+                target_height,
+            )
+        print(f"[preview-grid-homography] area after: {scaled_area}")
+        print(
+            "[preview-grid-autofit] before geometry",
+            {
+                "origin": scaled_area.get("origin"),
+                "box": scaled_area.get("box"),
+                "bubbleDimensions": scaled_area.get("bubbleDimensions"),
+                "bubblesGap": scaled_area.get("bubblesGap"),
+                "labelsGap": scaled_area.get("labelsGap"),
+                "autoFit": scaled_area.get("autoFit"),
+            },
+        )
+        fitted_area = autofit_preview_area_geometry(scaled_area)
+        print(
+            "[preview-grid-autofit] after geometry",
+            {
+                "origin": fitted_area.get("origin"),
+                "box": fitted_area.get("box"),
+                "bubbleDimensions": fitted_area.get("bubbleDimensions"),
+                "bubblesGap": fitted_area.get("bubblesGap"),
+                "labelsGap": fitted_area.get("labelsGap"),
+                "autoFit": fitted_area.get("autoFit"),
+            },
+        )
+        preview_area = expand_preview_area_box(fitted_area, target_width, target_height)
+        print(f"[preview-grid-scale] area before: {area}")
+        print(
+            "[preview-grid-scale] builder size:",
+            area_scale_info["original_page_dimensions"],
+            f"source={area_scale_info.get('builder_source')}",
+        )
+        print(f"[preview-grid-scale] target size: {area_scale_info['runtime_page_dimensions']}")
+        print(f"[preview-grid-scale] area after: {scaled_area}")
+        print(f"[preview-grid-scale] preview area padded: {preview_area}")
+        temp_template = build_template_from_omr_areas([preview_area], target_size)
         for block in temp_template.get("fieldBlocks", {}).values():
             origin = block.get("origin"); gap = block.get("bubblesGap"); lgap = block.get("labelsGap")
             bw, bh = block.get("bubbleDimensions", [19, 19])
-            labels = block.get("fieldLabels")
-            bvals = block.get("bubbleValues") or ["A", "B", "C", "D"]
-            direction = block.get("direction", "horizontal")
+            labels = block.get("fieldLabels") or []
+            field_type = str(block.get("fieldType") or "").strip()
+            if field_type:
+                bvals = FIELD_TYPE_VALUES.get(field_type, [])
+                direction = FIELD_TYPE_DIRECTIONS.get(field_type, "horizontal")
+            else:
+                bvals = block.get("bubbleValues") or ["A", "B", "C", "D"]
+                direction = block.get("direction", "horizontal")
+            print(
+                "[preview-grid-fieldtype]",
+                {
+                    "block": next(
+                        (name for name, item in temp_template.get("fieldBlocks", {}).items() if item is block),
+                        "",
+                    ),
+                    "fieldType": field_type or None,
+                    "direction": direction,
+                    "values": bvals,
+                    "labels": labels,
+                },
+            )
             total_q = sum(len(expand_field_label(l)) for l in labels)
             for q_idx in range(total_q):
                 for opt_idx in range(len(bvals)):
@@ -2299,7 +3881,35 @@ def calibrate_preview_grid(payload: dict = Body(...)):
                     cv2.circle(img, (int(cx), int(cy)), int(bw/2), (0, 0, 255), 1)
         _, buffer = cv2.imencode(".jpg", img)
         return {"grid_image": base64.b64encode(buffer).decode("utf-8")}
+    except HTTPException as e:
+        print(
+            "[preview-grid-error]",
+            {
+                "exception_type": type(e).__name__,
+                "status_code": e.status_code,
+                "exception_message": str(e.detail),
+                "payload_keys": sorted(payload.keys()) if isinstance(payload, dict) else None,
+                "area": area,
+                "target_size": list(target_size),
+            },
+        )
+        raise
     except Exception as e:
+        import traceback
+        tb = traceback.extract_tb(e.__traceback__)
+        crash = tb[-1] if tb else None
+        print(
+            "[preview-grid-error]",
+            {
+                "exception_type": type(e).__name__,
+                "exception_message": str(e),
+                "crash_line": None if crash is None else f"{crash.filename}:{crash.lineno} in {crash.name}",
+                "payload_keys": sorted(payload.keys()) if isinstance(payload, dict) else None,
+                "area": area,
+                "target_size": list(target_size),
+            },
+        )
+        traceback.print_exc()
         raise HTTPException(500, str(e))
 
 

@@ -1,0 +1,275 @@
+[
+  {
+    "key": "omr_1",
+    "label": "OMR-1",
+    "type": "omr",
+    "box": [
+      1800,
+      348,
+      2096,
+      1042
+    ],
+    "lang": "vi",
+    "blockName": "SoBaoDanh",
+    "semanticType": "SBD",
+    "labelPrefix": "sbd",
+    "labelStart": 1,
+    "labelCount": 6,
+    "physicalRows": 10,
+    "physicalCols": 6,
+    "autoFit": true,
+    "direction": "vertical",
+    "fieldType": "QTYPE_INT",
+    "fieldLabels": "sbd1..6",
+    "bubbleValues": "",
+    "bubblesGap": 71,
+    "labelsGap": 51,
+    "bubbleDimensions": [
+      37,
+      52
+    ],
+    "origin": [
+      1800,
+      348
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": true,
+    "includeInAnswerKey": false,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_2",
+    "label": "OMR-2",
+    "type": "omr",
+    "box": [
+      2168,
+      355,
+      2321,
+      1049
+    ],
+    "lang": "vi",
+    "blockName": "MaDe",
+    "semanticType": "MA_DE",
+    "labelPrefix": "made",
+    "labelStart": 1,
+    "labelCount": 3,
+    "physicalRows": 10,
+    "physicalCols": 3,
+    "autoFit": true,
+    "direction": "vertical",
+    "fieldType": "QTYPE_INT",
+    "fieldLabels": "made1..3",
+    "bubbleValues": "",
+    "bubblesGap": 71,
+    "labelsGap": 57,
+    "bubbleDimensions": [
+      38,
+      52
+    ],
+    "origin": [
+      2168,
+      355
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": true,
+    "includeInAnswerKey": false,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_3",
+    "label": "OMR-3",
+    "type": "omr",
+    "box": [
+      231,
+      1241,
+      599,
+      1837
+    ],
+    "lang": "vi",
+    "blockName": "OMR_Block_3",
+    "semanticType": "MCQ4",
+    "labelPrefix": "q",
+    "labelStart": 21,
+    "labelCount": 10,
+    "physicalRows": 10,
+    "physicalCols": 4,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_MCQ4",
+    "fieldLabels": "q21..30",
+    "bubbleValues": "",
+    "bubblesGap": 99,
+    "labelsGap": 61,
+    "bubbleDimensions": [
+      69,
+      44
+    ],
+    "origin": [
+      231,
+      1241
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_4",
+    "label": "OMR-4",
+    "type": "omr",
+    "box": [
+      801,
+      1247,
+      1159,
+      1844
+    ],
+    "lang": "vi",
+    "blockName": "OMR_Block_4",
+    "semanticType": "MCQ4",
+    "labelPrefix": "q",
+    "labelStart": 31,
+    "labelCount": 10,
+    "physicalRows": 10,
+    "physicalCols": 4,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_MCQ4",
+    "fieldLabels": "q31..40",
+    "bubbleValues": "",
+    "bubblesGap": 97,
+    "labelsGap": 61,
+    "bubbleDimensions": [
+      67,
+      44
+    ],
+    "origin": [
+      801,
+      1247
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_5",
+    "label": "OMR-5",
+    "type": "omr",
+    "box": [
+      1348,
+      1241,
+      1716,
+      1830
+    ],
+    "lang": "vi",
+    "blockName": "OMR_Block_5",
+    "semanticType": "MCQ4",
+    "labelPrefix": "q",
+    "labelStart": 41,
+    "labelCount": 10,
+    "physicalRows": 10,
+    "physicalCols": 4,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_MCQ4",
+    "fieldLabels": "q41..50",
+    "bubbleValues": "",
+    "bubblesGap": 99,
+    "labelsGap": 60,
+    "bubbleDimensions": [
+      69,
+      44
+    ],
+    "origin": [
+      1348,
+      1241
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_6",
+    "label": "OMR-6",
+    "type": "omr",
+    "box": [
+      238,
+      2068,
+      407,
+      2322
+    ],
+    "lang": "vi",
+    "blockName": "DungSai",
+    "semanticType": "TRUE_FALSE",
+    "labelPrefix": "ds",
+    "labelStart": 1,
+    "labelCount": 4,
+    "physicalRows": 4,
+    "physicalCols": 2,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_TRUE_FALSE",
+    "fieldLabels": "ds1..4",
+    "bubbleValues": "",
+    "bubblesGap": 106,
+    "labelsGap": 69,
+    "bubbleDimensions": [
+      63,
+      47
+    ],
+    "origin": [
+      238,
+      2068
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  },
+  {
+    "key": "omr_7",
+    "label": "OMR-7",
+    "type": "omr",
+    "box": [
+      430,
+      2068,
+      612,
+      2322
+    ],
+    "lang": "vi",
+    "blockName": "DungSai2",
+    "semanticType": "TRUE_FALSE",
+    "labelPrefix": "ds",
+    "labelStart": 5,
+    "labelCount": 4,
+    "physicalRows": 4,
+    "physicalCols": 2,
+    "autoFit": true,
+    "direction": "horizontal",
+    "fieldType": "QTYPE_TRUE_FALSE",
+    "fieldLabels": "ds5..8",
+    "bubbleValues": "",
+    "bubblesGap": 114,
+    "labelsGap": 69,
+    "bubbleDimensions": [
+      68,
+      47
+    ],
+    "origin": [
+      430,
+      2068
+    ],
+    "emptyValue": "",
+    "excludeFromAnswerKey": false,
+    "includeInAnswerKey": true,
+    "fieldLabelsManual": false,
+    "originEdited": true
+  }
+]

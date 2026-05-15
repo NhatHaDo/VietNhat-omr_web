@@ -1,0 +1,16 @@
+{
+  "id": "mau_phieu_moi",
+  "name": "Mẫu phiếu mới",
+  "target_width": 2480,
+  "target_height": 3508,
+  "coordinate_space": "template_2480x3508",
+  "normalized": false,
+  "calibrated": false,
+  "use_markers": false,
+  "useCropOnMarkers": false,
+  "use_crop_on_markers": false,
+  "marker_type": "",
+  "normalization_mode": "marker",
+  "template_path": "/Users/choconhatha/Downloads/vju-omr-web/backend/omr_core/custom_forms/mau_phieu_moi.template.json",
+  "config_path": "/Users/choconhatha/Downloads/vju-omr-web/backend/omr_core/custom_forms/mau_phieu_moi.config.json"
+}
