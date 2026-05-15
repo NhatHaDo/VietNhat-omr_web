@@ -1,0 +1,127 @@
+{
+  "pageDimensions": [
+    2480,
+    3508
+  ],
+  "bubbleDimensions": [
+    19,
+    19
+  ],
+  "preProcessors": [],
+  "use_markers": false,
+  "marker_type": "",
+  "fieldBlocks": {
+    "SoBaoDanh": {
+      "origin": [
+        1797,
+        348
+      ],
+      "bubblesGap": 72,
+      "labelsGap": 52,
+      "fieldLabels": [
+        "sbd1..6"
+      ],
+      "bubbleDimensions": [
+        37,
+        52
+      ],
+      "fieldType": "QTYPE_INT"
+    },
+    "MaDe": {
+      "origin": [
+        2168,
+        355
+      ],
+      "bubblesGap": 71,
+      "labelsGap": 57,
+      "fieldLabels": [
+        "made1..3"
+      ],
+      "bubbleDimensions": [
+        38,
+        52
+      ],
+      "fieldType": "QTYPE_INT"
+    },
+    "OMR_Block_3": {
+      "origin": [
+        231,
+        1241
+      ],
+      "bubblesGap": 99,
+      "labelsGap": 61,
+      "fieldLabels": [
+        "q21..30"
+      ],
+      "bubbleDimensions": [
+        69,
+        44
+      ],
+      "fieldType": "QTYPE_MCQ4"
+    },
+    "OMR_Block_4": {
+      "origin": [
+        791,
+        1247
+      ],
+      "bubblesGap": 102,
+      "labelsGap": 61,
+      "fieldLabels": [
+        "q31..40"
+      ],
+      "bubbleDimensions": [
+        70,
+        45
+      ],
+      "fieldType": "QTYPE_MCQ4"
+    },
+    "OMR_Block_5": {
+      "origin": [
+        1351,
+        1244
+      ],
+      "bubblesGap": 99,
+      "labelsGap": 60,
+      "fieldLabels": [
+        "q41..50"
+      ],
+      "bubbleDimensions": [
+        69,
+        44
+      ],
+      "fieldType": "QTYPE_MCQ4"
+    },
+    "DungSai": {
+      "origin": [
+        238,
+        2068
+      ],
+      "bubblesGap": 106,
+      "labelsGap": 69,
+      "fieldLabels": [
+        "ds1..4"
+      ],
+      "bubbleDimensions": [
+        63,
+        47
+      ],
+      "fieldType": "QTYPE_TRUE_FALSE"
+    },
+    "DungSai2": {
+      "origin": [
+        430,
+        2068
+      ],
+      "bubblesGap": 114,
+      "labelsGap": 69,
+      "fieldLabels": [
+        "ds5..8"
+      ],
+      "bubbleDimensions": [
+        68,
+        47
+      ],
+      "fieldType": "QTYPE_TRUE_FALSE"
+    }
+  }
+}
