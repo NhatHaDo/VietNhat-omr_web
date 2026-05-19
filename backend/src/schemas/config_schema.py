@@ -29,6 +29,28 @@ CONFIG_SCHEMA = {
                     "enum": ["white", "black"],
                     "type": "string",
                 },
+                "ENABLE_CLAHE": {"type": "boolean"},
+                "CLAHE_CLIP_LIMIT": {
+                    "type": "number",
+                    "minimum": 0.1,
+                    "maximum": 10,
+                },
+                "CLAHE_TILE_GRID_SIZE": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 32,
+                },
+                "ENABLE_DETECTION_DENOISE": {"type": "boolean"},
+                "INT_BLOCK_MAX_INNER_MEAN": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 255,
+                },
+                "INT_BLOCK_MIN_GAP": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": 100,
+                },
             },
         },
         "alignment_params": {
@@ -49,6 +71,7 @@ CONFIG_SCHEMA = {
                 "show_image_level": {"type": "integer", "minimum": 0, "maximum": 6},
                 "save_image_level": {"type": "integer", "minimum": 0, "maximum": 6},
                 "save_detections": {"type": "boolean"},
+                "DEBUG_DRAW_ALL_BUBBLES": {"type": "boolean"},
                 # This option moves multimarked files into a separate folder for manual checking, skipping evaluation
                 "filter_out_multimarked_files": {"type": "boolean"},
             },

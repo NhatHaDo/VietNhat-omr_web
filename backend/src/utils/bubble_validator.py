@@ -25,6 +25,27 @@ SPATIAL_STD_MAX  = 72.0   # std-dev của ma trận pixel tối; > ngưỡng nà
 # Quadrant imbalance: tỉ lệ tối nhất / nhạt nhất trong 4 góc ô
 # Dấu tích / X thường tập trung ở 1-2 góc → imbalance cao
 QUAD_RATIO_MAX   = 4.5    # > ngưỡng → lệch quá, coi là invalid
+QUAD_SOFT_FILL_MIN = 0.28
+QUAD_SOFT_FILL_MAX = 0.75
+QUAD_RATIO_SOFT_MAX = 8.0
+
+# Center-dot invalid mark: một chấm nhỏ ở giữa không phải tô bubble.
+CENTER_DOT_MIN_FILL_RATIO = 0.10
+CENTER_DOT_MAX_FILL_RATIO = 0.25
+CENTER_DOT_MIN_CENTER_SHARE = 0.55
+CENTER_DOT_SPATIAL_STD_MAX = 4.0
+
+# Half-filled invalid mark: chỉ tô rõ một nửa trái/phải hoặc trên/dưới.
+HALF_FILL_MIN_FILL_RATIO = 0.20
+HALF_FILL_MAX_FILL_RATIO = 0.75
+HALF_FILL_IMBALANCE_RATIO = 3.0
+HALF_FILL_TB_IMBALANCE_RATIO = 3.25
+HALF_FILL_MIN_DARK_HALF_RATIO = 0.35
+
+# Thin stroke invalid mark: checkmark / X / diagonal hatching.
+STROKE_MAX_FILL_RATIO = 0.60
+STROKE_MIN_BBOX_COVERAGE = 0.50
+STROKE_MAX_CONTOUR_EXTENT = 0.35
 
 # Contour-based: nếu có nhiều blob tối tách biệt → dấu X / gạch chéo
 MAX_DARK_BLOBS   = 2      # > số này → invalid
@@ -102,6 +123,84 @@ def _dark_blob_count(binary: np.ndarray) -> int:
     return significant
 
 
+def _is_center_dot(binary: np.ndarray, fill_ratio: float) -> bool:
+    if not (CENTER_DOT_MIN_FILL_RATIO <= fill_ratio <= CENTER_DOT_MAX_FILL_RATIO):
+        return False
+
+    total_dark = int(np.count_nonzero(binary))
+    if total_dark == 0:
+        return False
+
+    h, w = binary.shape
+    center_w = max(1, int(round(w * 0.40)))
+    center_h = max(1, int(round(h * 0.40)))
+    x1 = max(0, (w - center_w) // 2)
+    y1 = max(0, (h - center_h) // 2)
+    center = binary[y1 : y1 + center_h, x1 : x1 + center_w]
+    center_share = float(np.count_nonzero(center)) / float(total_dark)
+    if center_share >= CENTER_DOT_MIN_CENTER_SHARE:
+        return True
+    return _spatial_std(binary) < CENTER_DOT_SPATIAL_STD_MAX
+
+
+def _is_half_filled(binary: np.ndarray, fill_ratio: float) -> bool:
+    if not (HALF_FILL_MIN_FILL_RATIO <= fill_ratio < HALF_FILL_MAX_FILL_RATIO):
+        return False
+
+    h, w = binary.shape
+    mh, mw = h // 2, w // 2
+    left = binary[:, :mw]
+    right = binary[:, mw:]
+    top = binary[:mh, :]
+    bottom = binary[mh:, :]
+
+    left_ratio = float(np.count_nonzero(left)) / float(max(1, left.size))
+    right_ratio = float(np.count_nonzero(right)) / float(max(1, right.size))
+    top_ratio = float(np.count_nonzero(top)) / float(max(1, top.size))
+    bottom_ratio = float(np.count_nonzero(bottom)) / float(max(1, bottom.size))
+
+    lr_ratio = max(left_ratio, right_ratio) / (min(left_ratio, right_ratio) + 1e-6)
+    tb_ratio = max(top_ratio, bottom_ratio) / (min(top_ratio, bottom_ratio) + 1e-6)
+    darkest_half = max(left_ratio, right_ratio, top_ratio, bottom_ratio)
+
+    return (
+        darkest_half >= HALF_FILL_MIN_DARK_HALF_RATIO
+        and (
+            lr_ratio >= HALF_FILL_IMBALANCE_RATIO
+            or tb_ratio >= HALF_FILL_TB_IMBALANCE_RATIO
+        )
+    )
+
+
+def _is_stroke_mark(binary: np.ndarray, fill_ratio: float) -> bool:
+    if fill_ratio >= STROKE_MAX_FILL_RATIO:
+        return False
+
+    contours, _ = cv2.findContours(binary, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if not contours:
+        return False
+
+    largest = max(contours, key=cv2.contourArea)
+    contour_area = float(cv2.contourArea(largest))
+    x, y, w, h = cv2.boundingRect(largest)
+    bbox_area = float(max(1, w * h))
+    bubble_area = float(max(1, binary.shape[0] * binary.shape[1]))
+    bbox_coverage = bbox_area / bubble_area
+    contour_extent = contour_area / bbox_area
+
+    return (
+        bbox_coverage > STROKE_MIN_BBOX_COVERAGE
+        and contour_extent < STROKE_MAX_CONTOUR_EXTENT
+    )
+
+
+def _allow_soft_quadrant_imbalance(fill_ratio: float, qratio: float) -> bool:
+    return (
+        QUAD_SOFT_FILL_MIN <= fill_ratio < QUAD_SOFT_FILL_MAX
+        and qratio <= QUAD_RATIO_SOFT_MAX
+    )
+
+
 def is_bubble_valid(roi: np.ndarray) -> tuple[bool, str]:
     """
     Kiểm tra xem một bubble ROI có phải mẫu điền hợp lệ không.
@@ -139,9 +238,21 @@ def is_bubble_valid(roi: np.ndarray) -> tuple[bool, str]:
     if spatial > SPATIAL_STD_MAX:
         return False, f"uneven_distribution(std={spatial:.1f})"
 
-    # 4. Quadrant imbalance — tập trung ở một góc (dấu tích / X)
+    if _is_center_dot(binary, ratio):
+        return False, "center_dot"
+
+    if _is_half_filled(binary, ratio):
+        return False, "half_fill"
+
+    if _is_stroke_mark(binary, ratio):
+        return False, "stroke_mark"
+
+    # 4. Quadrant imbalance — tập trung ở một góc (dấu tích / X).
+    # Bubbles filled by hand can be slightly off-center. If the mark has enough
+    # fill to look like a real MCQ mark and the imbalance is only moderately
+    # above the old threshold, keep checking instead of rejecting immediately.
     qratio = _quadrant_ratio(binary)
-    if qratio > QUAD_RATIO_MAX:
+    if qratio > QUAD_RATIO_MAX and not _allow_soft_quadrant_imbalance(ratio, qratio):
         return False, f"corner_concentrated(ratio={qratio:.1f})"
 
     # 5. Nhiều blob tối → dấu X / gạch chéo

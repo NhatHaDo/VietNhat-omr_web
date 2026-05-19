@@ -72,14 +72,21 @@ except Exception:
 if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 from grade import grade_row, load_answer_key
+from custom_omr_debug import save_custom_debug_outputs_for_csv
 from src.core import ImageInstanceOps
 from src.processors.manager import PROCESSOR_MANAGER
 from src.template import Template
 from src.utils.image import ImageUtils
 from src.utils.parsing import open_config_with_defaults
-from ai_grading.ai_routes import router as ai_grading_router
+from bubble_first.routes import router as bubble_first_router
+import db as db_service
 
-app.include_router(ai_grading_router)
+app.include_router(bubble_first_router)
+
+
+@app.on_event("startup")
+def startup_init_db():
+    db_service.init_db()
 
 PADDLE_OCR_CACHE = {}
 EASYOCR_CACHE = {}
@@ -95,7 +102,7 @@ def load_json_file(path: Path, default):
 
 
 def save_json_file(path: Path, data):
-    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    tmp_path = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     tmp_path.replace(path)
 
@@ -349,6 +356,44 @@ def get_exam(exam_id: str, user: dict = Depends(get_current_user)):
     if not exam or not exam_belongs_to_user(exam, user):
         raise HTTPException(404, "Không tìm thấy kỳ thi")
     return {"exam": exam}
+
+
+def read_exam_job_rows(job_id: str) -> list[dict]:
+    if Path(job_id).name != job_id:
+        return []
+    csv_path = WORK_DIR / job_id / "scored.csv"
+    if not csv_path.exists():
+        return []
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        rows = []
+        for index, row in enumerate(csv.DictReader(f), start=1):
+            clean_row = dict(row)
+            clean_row.pop("checked_image", None)
+            clean_row["job_id"] = job_id
+            clean_row["row_index"] = index
+            rows.append(clean_row)
+        return rows
+
+
+@app.get("/exams/{exam_id}/papers")
+def list_exam_papers(exam_id: str, user: dict = Depends(get_current_user)):
+    exam = load_json_file(EXAMS_DB, {}).get(exam_id)
+    if not exam or not exam_belongs_to_user(exam, user):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+
+    job_ids = []
+    for job in exam.get("graded_jobs") or []:
+        job_id = str(job.get("job_id") if isinstance(job, dict) else job or "").strip()
+        if job_id and job_id not in job_ids:
+            job_ids.append(job_id)
+    last_job_id = str(exam.get("last_job_id") or "").strip()
+    if last_job_id and last_job_id not in job_ids:
+        job_ids.append(last_job_id)
+
+    papers = []
+    for job_id in job_ids:
+        papers.extend(read_exam_job_rows(job_id))
+    return {"exam": exam, "count": len(papers), "papers": papers}
 
 
 @app.put("/exams/{exam_id}")
@@ -1086,10 +1131,11 @@ def expand_field_label(label: str) -> list[str]:
     return [f"{prefix}{str(n).zfill(width)}" for n in range(start, end + step, step)]
 
 
-def save_upload_as_images(upload: UploadFile, input_dir: Path) -> list[Path]:
+def save_upload_as_images(upload: UploadFile, input_dir: Path, data: bytes | None = None) -> list[Path]:
     filename = Path(upload.filename or "input").name
     suffix = Path(filename).suffix.lower()
-    data = upload.file.read()
+    if data is None:
+        data = upload.file.read()
     if suffix == ".pdf" or upload.content_type == "application/pdf":
         try:
             import fitz
@@ -1201,6 +1247,34 @@ def image_to_base64(image) -> str:
     return base64.b64encode(buf.tobytes()).decode("utf-8")
 
 
+def qr_decode_variants(crop):
+    if crop is None or not getattr(crop, "size", 0):
+        return []
+
+    variants = [("opencv_qr", crop)]
+    h, w = crop.shape[:2]
+    min_side = max(1, min(h, w))
+    if min_side < 160:
+        scale = max(2, min(8, math.ceil(160 / min_side)))
+        variants.append((f"opencv_qr_up{scale}x", cv2.resize(crop, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC)))
+
+    pad = max(12, int(max(h, w) * 0.20))
+    variants.append((
+        "opencv_qr_padded",
+        cv2.copyMakeBorder(crop, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=(255, 255, 255)),
+    ))
+
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY) if len(crop.shape) == 3 else crop
+    _, otsu = cv2.threshold(gray, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+    variants.append(("opencv_qr_otsu", otsu))
+    variants.append((
+        "opencv_qr_otsu_padded",
+        cv2.copyMakeBorder(otsu, pad, pad, pad, pad, cv2.BORDER_CONSTANT, value=255),
+    ))
+
+    return variants
+
+
 def decode_qr(crop, *, debug_name: str = "qr", save_debug: bool = True) -> tuple[str, str]:
     debug_path = WORK_DIR / "qr_debug_last.jpg"
     try:
@@ -1216,25 +1290,35 @@ def decode_qr(crop, *, debug_name: str = "qr", save_debug: bool = True) -> tuple
 
     try:
         detector = cv2.QRCodeDetector()
-        qr_text, _, _ = detector.detectAndDecode(crop)
-        qr_text = normalize_ocr_text(qr_text)
-        if qr_text:
-            return qr_text, "opencv_qr"
+        for provider, variant in qr_decode_variants(crop):
+            qr_text, _, _ = detector.detectAndDecode(variant)
+            qr_text = normalize_ocr_text(qr_text)
+            if qr_text:
+                print(
+                    "[qr-detect-success]",
+                    {
+                        "debug_name": debug_name,
+                        "provider": provider,
+                        "variant_shape": None if variant is None else tuple(int(v) for v in variant.shape),
+                    },
+                )
+                return qr_text, provider
     except Exception as exc:
         print(f"[qr-detect] opencv error: {exc}")
 
     try:
         from pyzbar.pyzbar import decode as pyzbar_decode
-        decoded = pyzbar_decode(crop)
-        for item in decoded:
-            raw_data = getattr(item, "data", b"")
-            if isinstance(raw_data, bytes):
-                text = raw_data.decode("utf-8", errors="replace")
-            else:
-                text = str(raw_data)
-            text = normalize_ocr_text(text)
-            if text:
-                return text, "pyzbar_qr"
+        for provider, variant in qr_decode_variants(crop):
+            decoded = pyzbar_decode(variant)
+            for item in decoded:
+                raw_data = getattr(item, "data", b"")
+                if isinstance(raw_data, bytes):
+                    text = raw_data.decode("utf-8", errors="replace")
+                else:
+                    text = str(raw_data)
+                text = normalize_ocr_text(text)
+                if text:
+                    return text, provider.replace("opencv", "pyzbar")
         return "", "qr_not_detected"
     except Exception as exc:
         print(f"[qr-detect] pyzbar unavailable/error: {exc}")
@@ -1251,7 +1335,7 @@ def load_ocr_areas() -> list[dict]:
 
 
 FIELD_TYPE_VALUES = {
-    "QTYPE_INT": ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"],
+    "QTYPE_INT": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
     "QTYPE_INT_FROM_1": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"],
     "QTYPE_MCQ4": ["A", "B", "C", "D"],
     "QTYPE_MCQ5": ["A", "B", "C", "D", "E"],
@@ -1533,7 +1617,9 @@ def build_template_from_omr_areas(areas: list[dict], page_dimensions=DEFAULT_PAG
         expected_label_count = physical_cols if direction == "vertical" else physical_rows
         label_prefix = str(area.get("labelPrefix") or (semantic_preset or {}).get("labelPrefix") or "q").strip() or "q"
         label_start = parse_positive_int(area.get("labelStart"), 1)
-        if semantic_enabled and (semantic_preset or bool_from_payload(area.get("autoFit"), False)):
+        if is_custom_composite_int_answer_block(key, field_type, area):
+            raw_field_labels = composite_digit_field_labels(key, expected_label_count)
+        elif semantic_enabled and (semantic_preset or bool_from_payload(area.get("autoFit"), False)):
             raw_field_labels = [make_field_labels_range(label_prefix, label_start, expected_label_count)]
         else:
             raw_field_labels = parse_field_labels_raw(area.get("fieldLabels"))
@@ -1720,6 +1806,21 @@ def answer_label_for_key(field_key: str) -> str:
     return str(field_key or "")
 
 
+def norm_key(key: str) -> str:
+    return re.sub(r"(\d+)$", lambda match: str(int(match.group(1))), str(key or "").strip().lower())
+
+
+def is_custom_composite_int_answer_block(block_name: str, field_type: str, area: dict | None = None) -> bool:
+    if str(field_type or "").strip() not in NON_ANSWER_FIELD_TYPES:
+        return False
+    return should_include_answer_block(block_name, {"fieldType": field_type, "bubbleValues": []}, area)
+
+
+def composite_digit_field_labels(block_name: str, count: int) -> list[str]:
+    safe_prefix = re.sub(r"[^a-zA-Z0-9_]+", "_", str(block_name or "digit")).strip("_").lower() or "digit"
+    return [f"{safe_prefix}_d1..{max(1, int(count or 1))}"]
+
+
 def template_block_options(block: dict) -> list[str]:
     field_type = str(block.get("fieldType", "") or "").strip()
     if field_type in FIELD_TYPE_VALUES:
@@ -1794,6 +1895,18 @@ def extract_answer_fields_from_template(template: dict, areas=None) -> list[dict
         options = template_block_options(block)
         if not labels or not options:
             continue
+        field_type = str(block.get("fieldType", "") or "").strip()
+        if field_type in NON_ANSWER_FIELD_TYPES:
+            answer_fields.append({
+                "key": str(block_name),
+                "label": str((area or {}).get("label") or block_name),
+                "blockName": str(block_name),
+                "options": [],
+                "inputType": "text",
+                "sourceFields": [norm_key(label) for label in labels],
+                "composite": True,
+            })
+            continue
         for field_key in labels:
             answer_fields.append({
                 "key": field_key,
@@ -1802,6 +1915,65 @@ def extract_answer_fields_from_template(template: dict, areas=None) -> list[dict
                 "options": options,
             })
     return answer_fields
+
+
+def custom_composite_answer_fields(template: dict, areas=None) -> list[dict]:
+    if not isinstance(template, dict):
+        return []
+    field_blocks = template.get("fieldBlocks") or {}
+    if not isinstance(field_blocks, dict):
+        return []
+    area_by_key = build_area_answer_lookup(areas)
+    composites = []
+    for block_name, block in field_blocks.items():
+        if not isinstance(block, dict):
+            continue
+        area = area_by_key.get(str(block_name)) or area_by_key.get(str(block_name).lower())
+        if not should_include_answer_block(block_name, block, area):
+            continue
+        field_type = str(block.get("fieldType", "") or "").strip()
+        if field_type not in NON_ANSWER_FIELD_TYPES:
+            continue
+        labels = [norm_key(label) for label in expand_template_field_labels(block.get("fieldLabels"))]
+        if labels:
+            composites.append({"key": norm_key(str(block_name)), "sourceFields": labels})
+    return composites
+
+
+def write_custom_composite_results_csv(source_csv: Path, output_csv: Path, composites: list[dict]) -> Path:
+    if not composites:
+        return source_csv
+    with open(source_csv, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        rows = list(reader)
+        fieldnames = list(reader.fieldnames or [])
+    if not rows:
+        return source_csv
+
+    added = []
+    for composite in composites:
+        key = norm_key(composite.get("key", ""))
+        source_fields = [norm_key(label) for label in composite.get("sourceFields", []) if label]
+        if not key or not source_fields:
+            continue
+        if key not in fieldnames:
+            fieldnames.append(key)
+            added.append(key)
+        for row in rows:
+            parts = []
+            for source_field in source_fields:
+                value = str(row.get(source_field, row.get(source_field.upper(), "")) or "").strip()
+                if value:
+                    parts.append(value)
+            row[key] = "".join(parts)
+
+    if not added:
+        return source_csv
+    with open(output_csv, "w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        writer.writeheader()
+        writer.writerows(rows)
+    return output_csv
 
 
 def build_preview_field_block(area: dict) -> tuple[str, dict, list[str]]:
@@ -2550,10 +2722,13 @@ def extract_ocr_and_qr(image_path: Path, areas: list[dict] | None = None, page_d
         elif area_type == "qr":
             qr_text, provider = decode_qr(crop, debug_name=str(key))
             result[key] = qr_text
+            if qr_text and not result.get("qr_data"):
+                result["qr_data"] = qr_text
             providers.add(provider)
 
     qr_text, provider = decode_qr(image, debug_name="full_page", save_debug=False)
-    result["qr_data"] = qr_text
+    if qr_text or "qr_data" not in result:
+        result["qr_data"] = qr_text
     providers.add(provider)
 
     if providers:
@@ -2677,13 +2852,180 @@ def write_scored_files(csv_path: Path, fieldnames: list[str], rows: list[dict]):
         pass
 
 
+def read_csv_dicts(csv_path: Path) -> tuple[list[str], list[dict]]:
+    if not csv_path.exists():
+        return [], []
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        return reader.fieldnames or [], list(reader)
+
+
+def normalize_answer_key_payload(key_data: dict) -> dict:
+    normalized_answers = {}
+    for k, v in (key_data.get("answers") or {}).items():
+        nk = re.sub(r'(\d+)$', lambda m: str(int(m.group(1))), k.lower())
+        normalized_answers[nk] = str(v).strip().upper()
+    return normalized_answers
+
+
+def job_meta_path(job_dir: Path) -> Path:
+    return job_dir / "job.json"
+
+
+def corrections_path(job_dir: Path) -> Path:
+    return job_dir / "manual_corrections.json"
+
+
+def auto_scored_path(job_dir: Path) -> Path:
+    return job_dir / "auto_scored.csv"
+
+
+def ensure_auto_scored_snapshot(job_dir: Path):
+    src = job_dir / "scored.csv"
+    dest = auto_scored_path(job_dir)
+    if src.exists() and not dest.exists():
+        shutil.copy(src, dest)
+
+
+def row_with_checked_image(row: dict) -> dict:
+    response_row = dict(row)
+    response_row["checked_image"] = read_image_as_base64(response_row.get("output_path", ""))
+    return response_row
+
+
+def load_job_corrections(job_dir: Path) -> dict:
+    return load_json_file(corrections_path(job_dir), {})
+
+
+def save_job_corrections(job_dir: Path, corrections: dict):
+    save_json_file(corrections_path(job_dir), corrections)
+
+
+def find_row_by_file_id(rows: list[dict], file_id: str) -> dict | None:
+    if not file_id:
+        return None
+    for row in rows:
+        if row.get("file_id") == file_id:
+            return row
+    return None
+
+
+def load_known_upload_hashes() -> dict:
+    known = {}
+    for hash_path in WORK_DIR.glob("*/upload_hashes.json"):
+        job_id = hash_path.parent.name
+        data = load_json_file(hash_path, {})
+        for item in data.get("files") or []:
+            sha = str(item.get("sha256") or "").strip()
+            if not sha:
+                continue
+            known.setdefault(sha, {
+                "job_id": job_id,
+                "name": item.get("name") or "",
+            })
+    return known
+
+
+def remove_existing_upload_hash_records(file_hash: str):
+    def matches_upload_name(file_id: str, upload_names: set[str]) -> bool:
+        if file_id in upload_names:
+            return True
+        for upload_name in upload_names:
+            stem = Path(upload_name).stem
+            if stem and (file_id.startswith(f"{stem}_page") or file_id.startswith(f"{stem}-page")):
+                return True
+        return False
+
+    for hash_path in WORK_DIR.glob("*/upload_hashes.json"):
+        job_dir = hash_path.parent
+        data = load_json_file(hash_path, {})
+        files = data.get("files") or []
+        matched = [item for item in files if str(item.get("sha256") or "") == file_hash]
+        if not matched:
+            continue
+
+        matched_names = {Path(str(item.get("name") or "")).name for item in matched if item.get("name")}
+        for csv_path in [job_dir / "scored.csv", auto_scored_path(job_dir)]:
+            fieldnames, rows = read_csv_dicts(csv_path)
+            if not fieldnames:
+                continue
+            kept_rows = []
+            removed_file_ids = []
+            for row in rows:
+                file_id = Path(str(row.get("file_id") or "")).name
+                if matches_upload_name(file_id, matched_names):
+                    removed_file_ids.append(file_id)
+                    continue
+                kept_rows.append(row)
+            if len(kept_rows) != len(rows):
+                write_scored_files(csv_path, fieldnames, kept_rows)
+                corrections = load_job_corrections(job_dir)
+                for file_id in removed_file_ids:
+                    corrections.pop(file_id, None)
+                    for folder in [
+                        job_dir / "outputs" / "CheckedOMRs",
+                        job_dir / "inputs" / "vju_omr",
+                    ]:
+                        path = folder / file_id
+                        if path.exists() and path.is_file():
+                            path.unlink()
+                save_job_corrections(job_dir, corrections)
+
+        data["files"] = [item for item in files if str(item.get("sha256") or "") != file_hash]
+        data["updated_at"] = now_iso()
+        save_json_file(hash_path, data)
+
+
+def read_job_payload(job_id: str) -> dict:
+    if Path(job_id).name != job_id:
+        raise HTTPException(400, "Job id không hợp lệ")
+    job_dir = WORK_DIR / job_id
+    csv_path = job_dir / "scored.csv"
+    key_path = job_dir / "answer_key.json"
+    if not csv_path.exists():
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
+
+    _, rows = read_csv_dicts(csv_path)
+    saved_corrections = load_job_corrections(job_dir)
+    display_rows = []
+    for index, row in enumerate(rows):
+        display_row = row_with_checked_image(row)
+        display_row["manual_corrections"] = saved_corrections.get(row.get("file_id", "") or str(index), {})
+        display_rows.append(display_row)
+    key_data = load_json_file(key_path, {}) if key_path.exists() else {}
+    meta = load_json_file(job_meta_path(job_dir), {})
+    return {
+        "job_id": job_id,
+        "count": len(display_rows),
+        "rows": display_rows,
+        "answers": normalize_answer_key_payload(key_data),
+        "answerSections": key_data.get("answerSections"),
+        "scoring": key_data.get("scoring"),
+        "templateMode": meta.get("template_mode") or meta.get("templateMode") or "vju",
+        "customFormId": meta.get("custom_form_id") or "default",
+        "templateLabel": meta.get("template_label") or ("Mẫu phiếu VJU" if (meta.get("template_mode") or "vju") == "vju" else "Mẫu phiếu khác"),
+        "manual_corrections": saved_corrections,
+        "created_at": meta.get("created_at"),
+        "updated_at": meta.get("updated_at"),
+    }
+
+
 @app.post("/grade")
 async def grade_papers(
     images: list[UploadFile] = File(...),
     answer_key: str = Form(...),
     template_mode: str = Form("vju"),
     custom_form_id: str = Form("default"),
+    exam_id: str = Form(""),
+    debug: bool = Form(False),
+    force_regrade: bool = Form(False),
 ):
+    exam_id = str(exam_id or "").strip()
+    if not exam_id:
+        raise HTTPException(400, "Vui lòng chọn kỳ thi trước khi chấm")
+    if not db_service.get_exam(exam_id):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+
     job_id  = uuid.uuid4().hex[:8]
     job_dir = WORK_DIR / job_id
     input_dir  = job_dir / "inputs" / "vju_omr"
@@ -2694,14 +3036,91 @@ async def grade_papers(
     try:
         # 1. Lưu ảnh upload
         saved_inputs = []
+        seen_upload_hashes = {}
+        duplicate_in_batch = []
+        already_graded = []
+        pending_uploads = []
         for img in images:
-            saved_inputs.extend(save_upload_as_images(img, input_dir))
+            data = await img.read()
+            file_hash = hashlib.sha256(data).hexdigest()
+            filename = Path(img.filename or "input").name
+            if file_hash in seen_upload_hashes:
+                duplicate_in_batch.append({
+                    "name": filename,
+                    "sha256": file_hash,
+                    "duplicate_of": seen_upload_hashes[file_hash],
+                    "reason": "duplicate_in_batch",
+                })
+                continue
+            seen_upload_hashes[file_hash] = filename
+            existing_for_exam = db_service.find_uploaded_by_hash(exam_id, file_hash)
+            if existing_for_exam:
+                duplicate = existing_for_exam[0]
+                already_graded.append({
+                    "name": filename,
+                    "sha256": file_hash,
+                    "old_name": duplicate.get("file_name") or "",
+                    "job_id": duplicate.get("job_id"),
+                    "reason": "already_graded",
+                })
+                if not force_regrade:
+                    continue
+            pending_uploads.append((img, data, file_hash, filename))
+
+        if already_graded and not force_regrade:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "status": "already_graded",
+                    "message": "Các file này đã chấm trong kỳ thi này",
+                    "already_graded": already_graded,
+                    "duplicate_in_batch": duplicate_in_batch,
+                },
+            )
+
+        if force_regrade:
+            for item in already_graded:
+                db_service.remove_uploaded_hash_for_exam(exam_id, item["sha256"])
+                remove_existing_upload_hash_records(item["sha256"])
+
+        for img, data, file_hash, filename in pending_uploads:
+            saved_inputs.extend(save_upload_as_images(img, input_dir, data=data))
         if not saved_inputs:
-            raise HTTPException(400, "Không có ảnh/PDF hợp lệ để chấm")
+            duplicate_names = ", ".join(item["name"] for item in duplicate_in_batch)
+            detail = "File bị trùng" if duplicate_names else "Không có ảnh/PDF hợp lệ để chấm"
+            if duplicate_names:
+                detail += f": {duplicate_names}"
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "detail": detail,
+                    "duplicate_in_batch": duplicate_in_batch,
+                    "already_graded": already_graded,
+                },
+            )
+        save_json_file(job_dir / "upload_hashes.json", {
+            "created_at": now_iso(),
+            "files": [{"name": name, "sha256": sha} for sha, name in seen_upload_hashes.items()],
+            "duplicate_in_batch": duplicate_in_batch,
+            "already_graded_replaced": already_graded if force_regrade else [],
+        })
+        input_sizes_before = {}
+        for img_path in saved_inputs:
+            img_before = cv2.imread(str(img_path))
+            input_sizes_before[img_path.name] = None if img_before is None else [
+                int(img_before.shape[1]),
+                int(img_before.shape[0]),
+            ]
 
         # 2. Copy template, config, marker
         selected_template = OMR_CORE / "template.json"
         selected_config = OMR_CORE / "config.json"
+        custom_debug_requested = (
+            bool_from_payload(debug, False)
+            or os.environ.get("DEBUG_CUSTOM_OMR", "").strip().lower() in {"1", "true", "yes", "on"}
+        )
+        custom_debug_enabled = template_mode == "custom"
+        custom_alignment_by_file = {}
         selected_template_data = None
         custom_use_markers = False
         custom_areas = []
@@ -2709,7 +3128,17 @@ async def grade_papers(
         runtime_homography_matrix = None
         homography_template_source = None
         homography_areas_source = None
+        alignment_status = None
+        alignment_warning = ""
+        custom_response_warnings = []
         if template_mode == "custom":
+            print("[CUSTOM_GRADE] template_mode=", template_mode)
+            print("[CUSTOM_GRADE] custom_form_id=", custom_form_id)
+            print("[CUSTOM_GRADE] DEBUG_CUSTOM_OMR=", os.getenv("DEBUG_CUSTOM_OMR"))
+            print("[CUSTOM_GRADE] debug_requested=", custom_debug_requested)
+            print("[CUSTOM_GRADE] debug_enabled=", custom_debug_enabled)
+            print("[CUSTOM_GRADE] job_dir=", job_dir)
+            print("[CUSTOM_GRADE] output_dir=", output_dir)
             form_id = safe_form_id(custom_form_id)
             candidate = CUSTOM_FORMS / f"{form_id}.template.json"
             custom_config_path = CUSTOM_FORMS / f"{form_id}.config.json"
@@ -2754,6 +3183,45 @@ async def grade_papers(
                 config_data_for_debug = json.loads(selected_config.read_text(encoding="utf-8"))
             except Exception as config_debug_err:
                 print(f"[grade-debug-custom] cannot read config for debug: {config_debug_err}")
+            def has_crop_on_markers_preprocessor(data):
+                pre_processors = (data or {}).get("preProcessors") or (data or {}).get("preprocessors") or []
+                if not isinstance(pre_processors, list):
+                    return False
+                for processor in pre_processors:
+                    if isinstance(processor, dict) and processor.get("name") == "CropOnMarkers":
+                        return True
+                    if isinstance(processor, str) and processor == "CropOnMarkers":
+                        return True
+                return False
+
+            meta_has_markers = bool(
+                meta_data.get("useCropOnMarkers")
+                or meta_data.get("use_crop_on_markers")
+                or meta_data.get("use_markers")
+            )
+            template_has_markers = has_crop_on_markers_preprocessor(selected_template_data)
+            config_has_markers = has_crop_on_markers_preprocessor(config_data_for_debug)
+            has_markers_alignment = bool(custom_use_markers or meta_has_markers or template_has_markers or config_has_markers)
+            has_calibration_alignment = calib_path.exists()
+            custom_use_markers = has_markers_alignment
+            if has_markers_alignment and has_calibration_alignment:
+                alignment_status = "markers"
+                print(
+                    f"[CUSTOM_ALIGNMENT] form_id={form_id} markers and calibration present; "
+                    "alignment_status=markers (markers preferred)"
+                )
+            elif has_markers_alignment:
+                alignment_status = "markers"
+            elif has_calibration_alignment:
+                alignment_status = "calibration"
+            else:
+                alignment_status = "no_alignment"
+                alignment_warning = (
+                    "Custom form has no markers/calibration; images are only resized, "
+                    "so perspective/skew may cause wrong detection."
+                )
+                custom_response_warnings.append(alignment_warning)
+                print(f"[CUSTOM_ALIGNMENT][WARN] form_id={form_id} no markers/calibration")
             print(
                 "[grade-debug-custom]",
                 {
@@ -2783,6 +3251,12 @@ async def grade_papers(
                     custom_areas = []
             homography_template_source = copy.deepcopy(selected_template_data)
             homography_areas_source = copy.deepcopy(custom_areas)
+            for img_p in saved_inputs:
+                custom_alignment_by_file[img_p.name] = {
+                    "method": "crop_on_markers" if custom_use_markers else "fallback_resize",
+                    "success": True,
+                    "fallback_reason": "" if custom_use_markers else "no custom calibration anchors",
+                }
             if calibration_target_size:
                 first_before = None
                 field_blocks_before = selected_template_data.get("fieldBlocks") or {}
@@ -2858,6 +3332,11 @@ async def grade_papers(
                             if runtime_homography_matrix is None and warp_matrix is not None:
                                 runtime_homography_matrix = warp_matrix
                             after_size = None if warped_img is None else [int(warped_img.shape[1]), int(warped_img.shape[0])]
+                            custom_alignment_by_file[img_p.name] = {
+                                "method": "manual_anchor_warp",
+                                "success": warped_img is not None,
+                                "fallback_reason": "" if warped_img is not None else "warp returned empty image",
+                            }
                             if warped_img is not None:
                                 cv2.imwrite(str(WORK_DIR / "debug_warped.jpg"), warped_img)
                             print(
@@ -2876,6 +3355,12 @@ async def grade_papers(
                             )
                 except Exception as calib_err:
                     print(f"[grade] Calibration warp failed: {calib_err}")
+                    for img_p in saved_inputs:
+                        custom_alignment_by_file[img_p.name] = {
+                            "method": "fallback_resize",
+                            "success": True,
+                            "fallback_reason": f"manual calibration warp failed: {calib_err}",
+                        }
             if calibration_target_size:
                 target_width, target_height = calibration_target_size
                 first_fb_before = None
@@ -2989,6 +3474,7 @@ async def grade_papers(
             raise HTTPException(500, "Không tìm thấy CSV output")
         latest_csv = csv_files[-1]
         print(f"[grade] Found OMRChecker CSV: {latest_csv}")
+
         with open(latest_csv, encoding="utf-8") as f:
             reader = csv.DictReader(f)
             first_row = next(reader, None)
@@ -3012,11 +3498,57 @@ async def grade_papers(
                     + error_hint,
                 )
 
+        if custom_debug_enabled:
+            try:
+                print("[CUSTOM_DEBUG] calling helper")
+                written_debug = save_custom_debug_outputs_for_csv(
+                    latest_csv=Path(latest_csv),
+                    input_dir=input_dir,
+                    template_path=input_dir / "template.json",
+                    config_path=input_dir / "config.json",
+                    output_dir=job_dir / "debug",
+                    answer_key_data=key_data,
+                    image_sizes_before=input_sizes_before,
+                    alignment_by_file=custom_alignment_by_file,
+                )
+                print(
+                    "[custom-debug]",
+                    {
+                        "job_id": job_id,
+                        "debug_dir": str(job_dir / "debug"),
+                        "files": written_debug,
+                    },
+                )
+            except Exception as e:
+                print("[CUSTOM_DEBUG][ERROR]", repr(e))
+
+        grading_csv = latest_csv
+        if template_mode == "custom":
+            try:
+                composite_fields = custom_composite_answer_fields(selected_template_data or {}, custom_areas)
+                grading_csv = str(write_custom_composite_results_csv(
+                    Path(latest_csv),
+                    job_dir / "custom_results_with_composites.csv",
+                    composite_fields,
+                ))
+                if composite_fields:
+                    print(
+                        "[CUSTOM_COMPOSITE]",
+                        {
+                            "job_id": job_id,
+                            "fields": composite_fields,
+                            "grading_csv": grading_csv,
+                        },
+                    )
+            except Exception as composite_err:
+                print("[CUSTOM_COMPOSITE][ERROR]", repr(composite_err))
+                grading_csv = latest_csv
+
         # 7. Chạy grade.py
         out_csv  = str(job_dir / "scored.csv")
         result2  = subprocess.run(
             [sys.executable, str(GRADE_PY),
-             "--results", latest_csv,
+             "--results", grading_csv,
              "--key", str(key_path),
              "--out", out_csv],
             cwd=str(BASE_DIR),
@@ -3053,19 +3585,77 @@ async def grade_papers(
         if persisted_rows:
             fieldnames = list(persisted_rows[0].keys())
             write_scored_files(Path(out_csv), fieldnames, persisted_rows)
+            ensure_auto_scored_snapshot(job_dir)
+            db_service.create_job(
+                job_id,
+                exam_id,
+                status="completed",
+                template_type=template_mode,
+                total_files=len(rows),
+                workdir=str(job_dir),
+            )
+            for _, data, file_hash, filename in pending_uploads:
+                db_service.store_uploaded_file(exam_id, job_id, filename, len(data), file_hash)
+            for idx, row in enumerate(persisted_rows):
+                db_service.store_sheet(exam_id=exam_id, job_id=job_id, row_index=idx, row=row)
+            save_json_file(job_meta_path(job_dir), {
+                "id": job_id,
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+                "status": "completed",
+                "exam_id": exam_id,
+                "template_mode": template_mode,
+                "custom_form_id": custom_form_id,
+                "total_files": len(rows),
+            })
 
         # 9. Normalize answers để trả về frontend
-        normalized_answers = {}
-        for k, v in key_data.get("answers", {}).items():
-            nk = re.sub(r'(\d+)$', lambda m: str(int(m.group(1))), k.lower())
-            normalized_answers[nk] = str(v).strip().upper()
+        normalized_answers = normalize_answer_key_payload(key_data)
 
-        return JSONResponse({
+        linked_exam = None
+        clean_exam_id = safe_form_id(exam_id) if exam_id else ""
+        if clean_exam_id:
+            exams = load_json_file(EXAMS_DB, {})
+            exam = exams.get(clean_exam_id)
+            if exam:
+                exam["graded_count"] = int(exam.get("graded_count") or 0) + len(rows)
+                exam["last_job_id"] = job_id
+                exam["last_graded_at"] = now_iso()
+                graded_jobs = exam.get("graded_jobs") if isinstance(exam.get("graded_jobs"), list) else []
+                graded_jobs.append({
+                    "job_id": job_id,
+                    "graded_at": exam["last_graded_at"],
+                    "paper_count": len(rows),
+                    "template_mode": template_mode,
+                    "custom_form_id": custom_form_id,
+                })
+                exam["graded_jobs"] = graded_jobs
+                exam["updated_at"] = now_iso()
+                exams[clean_exam_id] = exam
+                save_json_file(EXAMS_DB, exams)
+                linked_exam = exam
+
+        response_payload = {
             "job_id":  job_id,
             "count":   len(rows),
             "rows":    rows,
             "answers": normalized_answers,
-        })
+            "exam_id": exam_id,
+            "answerSections": key_data.get("answerSections"),
+            "scoring": key_data.get("scoring"),
+            "templateMode": template_mode,
+            "customFormId": custom_form_id,
+            "duplicate_in_batch": duplicate_in_batch,
+            "already_graded_replaced": already_graded if force_regrade else [],
+        }
+        if linked_exam:
+            response_payload["exam"] = linked_exam
+        if template_mode == "custom":
+            response_payload["alignment_status"] = alignment_status
+            response_payload["alignment_warning"] = alignment_warning
+            response_payload["warnings"] = custom_response_warnings
+
+        return JSONResponse(response_payload)
 
     except HTTPException:
         raise
@@ -3097,6 +3687,134 @@ def download_csv(job_id: str):
     )
 
 
+def clean_exam_payload(payload: dict) -> dict:
+    return {
+        "name": payload.get("name"),
+        "subject_name": payload.get("subject_name"),
+        "subject_code": payload.get("subject_code"),
+        "semester": payload.get("semester"),
+        "academic_year": payload.get("academic_year"),
+        "lecturer_name": payload.get("lecturer_name"),
+        "student_count": payload.get("student_count"),
+        "class_name": payload.get("class_name"),
+        "faculty": payload.get("faculty"),
+        "exam_date": payload.get("exam_date"),
+        "exam_time": payload.get("exam_time"),
+        "room": payload.get("room"),
+        "shift": payload.get("shift"),
+        "student_list_path": payload.get("student_list_path"),
+        "notes": payload.get("notes"),
+    }
+
+
+@app.get("/api/exams")
+def api_list_exams():
+    return {"exams": db_service.list_exams()}
+
+
+@app.post("/api/exams")
+def api_create_exam(payload: dict = Body(...)):
+    try:
+        exam = db_service.save_exam(clean_exam_payload(payload))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"exam": exam}
+
+
+@app.get("/api/exams/{exam_id}")
+def api_get_exam(exam_id: str):
+    exam = db_service.get_exam(exam_id)
+    if not exam:
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    return {"exam": exam}
+
+
+@app.patch("/api/exams/{exam_id}")
+def api_update_exam(exam_id: str, payload: dict = Body(...)):
+    if not db_service.get_exam(exam_id):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    try:
+        exam = db_service.save_exam(clean_exam_payload(payload), exam_id=exam_id)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    return {"exam": exam}
+
+
+@app.delete("/api/exams/{exam_id}")
+def api_delete_exam(exam_id: str):
+    db_service.delete_exam(exam_id)
+    return {"status": "ok"}
+
+
+@app.get("/api/exams/{exam_id}/summary")
+def api_exam_summary(exam_id: str):
+    if not db_service.get_exam(exam_id):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    return {"summary": db_service.exam_summary(exam_id)}
+
+
+@app.get("/api/exams/{exam_id}/sheets")
+def api_exam_sheets(exam_id: str):
+    if not db_service.get_exam(exam_id):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    return {"sheets": db_service.list_sheets(exam_id)}
+
+
+@app.get("/api/exams/{exam_id}/jobs")
+def api_exam_jobs(exam_id: str):
+    if not db_service.get_exam(exam_id):
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    return {"jobs": db_service.list_jobs(exam_id)}
+
+
+@app.get("/api/jobs")
+def api_jobs(exam_id: str = ""):
+    return {"jobs": db_service.list_jobs(exam_id or None)}
+
+
+@app.get("/api/jobs/{job_id}")
+def api_job(job_id: str):
+    return get_job(job_id)
+
+
+@app.get("/api/sheets/{sheet_id}")
+def api_sheet(sheet_id: str):
+    sheet = db_service.get_sheet(sheet_id)
+    if not sheet:
+        raise HTTPException(404, "Không tìm thấy phiếu")
+    return {"sheet": sheet}
+
+
+@app.get("/jobs")
+def list_jobs():
+    jobs = []
+    for job_dir in sorted(WORK_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
+        if not job_dir.is_dir():
+            continue
+        csv_path = job_dir / "scored.csv"
+        if not csv_path.exists():
+            continue
+        _, rows = read_csv_dicts(csv_path)
+        meta = load_json_file(job_meta_path(job_dir), {})
+        jobs.append({
+            "id": job_dir.name,
+            "job_id": job_dir.name,
+            "created_at": meta.get("created_at") or datetime.fromtimestamp(job_dir.stat().st_mtime).isoformat(),
+            "updated_at": meta.get("updated_at") or datetime.fromtimestamp(csv_path.stat().st_mtime).isoformat(),
+            "status": meta.get("status") or "completed",
+            "template_mode": meta.get("template_mode") or "vju",
+            "custom_form_id": meta.get("custom_form_id") or "default",
+            "total_files": meta.get("total_files") or len(rows),
+            "count": len(rows),
+        })
+    return {"jobs": jobs, "count": len(jobs)}
+
+
+@app.get("/jobs/{job_id}")
+def get_job(job_id: str):
+    return read_job_payload(job_id)
+
+
 @app.get("/jobs/{job_id}/images")
 def list_job_images(job_id: str):
     checked_dir = WORK_DIR / job_id / "outputs" / "CheckedOMRs"
@@ -3122,6 +3840,57 @@ def get_job_image(job_id: str, image_name: str):
         raise HTTPException(404, "Không tìm thấy ảnh visual check")
     media_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
     return FileResponse(str(image_path), media_type=media_type, filename=image_path.name)
+
+
+@app.get("/jobs/{job_id}/original-images/{image_name}")
+def get_job_original_image(job_id: str, image_name: str):
+    if Path(image_name).name != image_name:
+        raise HTTPException(400, "Tên ảnh không hợp lệ")
+    image_path = WORK_DIR / job_id / "inputs" / "vju_omr" / image_name
+    if not image_path.exists() or not image_path.is_file():
+        raise HTTPException(404, "Không tìm thấy ảnh gốc")
+    media_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
+    return FileResponse(str(image_path), media_type=media_type, filename=image_path.name)
+
+
+@app.get("/debug-files/{job_id}")
+def list_debug_files(job_id: str):
+    if Path(job_id).name != job_id:
+        raise HTTPException(400, "Job id không hợp lệ")
+    debug_dir = WORK_DIR / job_id / "debug"
+    if not debug_dir.exists() or not debug_dir.is_dir():
+        raise HTTPException(404, "Không tìm thấy debug files")
+
+    files = []
+    for file_path in sorted(debug_dir.iterdir()):
+        if not file_path.is_file():
+            continue
+        files.append({
+            "name": file_path.name,
+            "size": file_path.stat().st_size,
+            "url": f"/debug-files/{job_id}/{file_path.name}",
+        })
+    return {"job_id": job_id, "count": len(files), "files": files}
+
+
+@app.get("/debug-files/{job_id}/{filename}")
+def get_debug_file(job_id: str, filename: str):
+    if Path(job_id).name != job_id:
+        raise HTTPException(400, "Job id không hợp lệ")
+    if Path(filename).name != filename:
+        raise HTTPException(400, "Tên file không hợp lệ")
+    file_path = WORK_DIR / job_id / "debug" / filename
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(404, "Không tìm thấy debug file")
+
+    suffix = file_path.suffix.lower()
+    media_type = {
+        ".png": "image/png",
+        ".jpg": "image/jpeg",
+        ".jpeg": "image/jpeg",
+        ".json": "application/json; charset=utf-8",
+    }.get(suffix, "application/octet-stream")
+    return FileResponse(str(file_path), media_type=media_type, filename=file_path.name)
 
 
 @app.delete("/jobs/{job_id}/rows/{row_index}")
@@ -3163,29 +3932,80 @@ def update_scored_row(job_id: str, row_index: int, payload: dict = Body(...)):
     if not isinstance(corrections, dict):
         raise HTTPException(400, "corrections không hợp lệ")
 
-    with open(csv_path, newline="", encoding="utf-8") as f:
-        reader = csv.DictReader(f)
-        fieldnames = reader.fieldnames or []
-        rows = list(reader)
+    ensure_auto_scored_snapshot(job_dir)
+    fieldnames, rows = read_csv_dicts(csv_path)
 
     if row_index < 0 or row_index >= len(rows):
         raise HTTPException(404, "Dòng cần sửa không tồn tại")
 
-    row = dict(rows[row_index])
+    current_row = dict(rows[row_index])
+    file_id = current_row.get("file_id", "")
+    _, auto_rows = read_csv_dicts(auto_scored_path(job_dir))
+    auto_row = find_row_by_file_id(auto_rows, file_id) or (auto_rows[row_index] if row_index < len(auto_rows) else current_row)
+    row = dict(auto_row)
     for key, value in corrections.items():
         if key in fieldnames:
             row[key] = str(value).strip().upper()
 
-    answers, scoring = load_answer_key(str(key_path))
-    updated = grade_row(row, answers, scoring)
+    answers, scoring, sections = load_answer_key(str(key_path))
+    updated = grade_row(row, answers, scoring, sections)
     rows[row_index] = updated
     write_scored_files(csv_path, fieldnames, rows)
 
-    response_row = dict(updated)
-    response_row["checked_image"] = read_image_as_base64(response_row.get("output_path", ""))
+    saved_corrections = load_job_corrections(job_dir)
+    saved_corrections[file_id or str(row_index)] = {
+        key: str(value).strip().upper()
+        for key, value in corrections.items()
+        if key in fieldnames
+    }
+    save_job_corrections(job_dir, saved_corrections)
+    db_service.update_sheet_correction(job_id, row_index, updated, saved_corrections.get(file_id or str(row_index), {}))
+    meta = load_json_file(job_meta_path(job_dir), {})
+    meta["updated_at"] = now_iso()
+    save_json_file(job_meta_path(job_dir), meta)
+
+    response_row = row_with_checked_image(updated)
+    response_row["manual_corrections"] = saved_corrections.get(file_id or str(row_index), {})
     return {
         "status": "ok",
         "row": response_row,
+        "count": len(rows),
+    }
+
+
+@app.post("/jobs/{job_id}/rows/{row_index}/reset")
+def reset_scored_row(job_id: str, row_index: int):
+    job_dir = WORK_DIR / job_id
+    csv_path = job_dir / "scored.csv"
+    if not csv_path.exists():
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
+
+    ensure_auto_scored_snapshot(job_dir)
+    fieldnames, rows = read_csv_dicts(csv_path)
+    _, auto_rows = read_csv_dicts(auto_scored_path(job_dir))
+    if row_index < 0 or row_index >= len(rows):
+        raise HTTPException(404, "Dòng cần reset không tồn tại")
+
+    current_row = rows[row_index]
+    file_id = current_row.get("file_id", "")
+    auto_row = find_row_by_file_id(auto_rows, file_id) or (auto_rows[row_index] if row_index < len(auto_rows) else None)
+    if not auto_row:
+        raise HTTPException(404, "Không tìm thấy kết quả tự động gốc")
+
+    rows[row_index] = dict(auto_row)
+    write_scored_files(csv_path, fieldnames, rows)
+
+    saved_corrections = load_job_corrections(job_dir)
+    saved_corrections.pop(file_id or str(row_index), None)
+    save_job_corrections(job_dir, saved_corrections)
+    db_service.reset_sheet_correction(job_id, row_index)
+    meta = load_json_file(job_meta_path(job_dir), {})
+    meta["updated_at"] = now_iso()
+    save_json_file(job_meta_path(job_dir), meta)
+
+    return {
+        "status": "ok",
+        "row": {**row_with_checked_image(rows[row_index]), "manual_corrections": {}},
         "count": len(rows),
     }
 
@@ -3962,17 +4782,96 @@ def calibrate_test_detect(payload: dict = Body(...)):
 
 @app.put("/calibrate/save")
 def calibrate_save(payload: dict = Body(...)):
+    payload = payload or {}
     form_id = safe_form_id(payload.get("form_id"))
     anchor_points = payload.get("anchor_points")
     areas = payload.get("areas") or []
-    target_size = DEFAULT_PAGE_SIZE
-    target_width, target_height = target_size
     if not form_id:
         raise HTTPException(400, "form_id không hợp lệ")
     if not isinstance(anchor_points, list) or len(anchor_points) != 4:
         raise HTTPException(400, "anchor_points phải có đúng 4 điểm")
     if not isinstance(areas, list):
         raise HTTPException(400, "areas không hợp lệ")
+
+    def read_positive_size(data: dict | None, width_keys, height_keys):
+        if not isinstance(data, dict):
+            return None
+        width_raw = next((data.get(key) for key in width_keys if data.get(key) is not None), None)
+        height_raw = next((data.get(key) for key in height_keys if data.get(key) is not None), None)
+        try:
+            width = int(width_raw)
+            height = int(height_raw)
+        except (TypeError, ValueError):
+            return None
+        if width <= 0 or height <= 0:
+            return None
+        return width, height
+
+    meta_path = CUSTOM_FORMS / f"{form_id}.meta.json"
+    template_path = CUSTOM_FORMS / f"{form_id}.template.json"
+    meta_data = {}
+    template_data = {}
+    if meta_path.exists():
+        try:
+            meta_data = json.loads(meta_path.read_text(encoding="utf-8"))
+        except Exception as meta_err:
+            print(f"[CUSTOM_CALIBRATION][WARN] form_id={form_id} cannot read meta: {meta_err}")
+    if template_path.exists():
+        try:
+            template_data = json.loads(template_path.read_text(encoding="utf-8"))
+        except Exception as template_err:
+            print(f"[CUSTOM_CALIBRATION][WARN] form_id={form_id} cannot read template: {template_err}")
+
+    target_size = read_positive_size(
+        payload,
+        ("target_width", "page_width", "pageWidth"),
+        ("target_height", "page_height", "pageHeight"),
+    )
+    target_source = "request" if target_size else ""
+    if target_size is None:
+        target_size = read_positive_size(
+            meta_data,
+            ("target_width", "page_width", "pageWidth"),
+            ("target_height", "page_height", "pageHeight"),
+        )
+        target_source = "meta" if target_size else ""
+    if target_size is None:
+        page_dimensions = template_data.get("pageDimensions") if isinstance(template_data, dict) else None
+        if isinstance(page_dimensions, list) and len(page_dimensions) >= 2:
+            target_size = read_positive_size(
+                {"width": page_dimensions[0], "height": page_dimensions[1]},
+                ("width",),
+                ("height",),
+            )
+            target_source = "template" if target_size else ""
+    if target_size is None:
+        target_size = DEFAULT_PAGE_SIZE
+        target_source = "default"
+
+    target_width, target_height = target_size
+    template_page_size = None
+    template_page_dimensions = template_data.get("pageDimensions") if isinstance(template_data, dict) else None
+    if isinstance(template_page_dimensions, list) and len(template_page_dimensions) >= 2:
+        template_page_size = read_positive_size(
+            {"width": template_page_dimensions[0], "height": template_page_dimensions[1]},
+            ("width",),
+            ("height",),
+        )
+    if template_page_size and template_page_size != target_size:
+        print(
+            "[CUSTOM_CALIBRATION][WARN] "
+            f"form_id={form_id} calibration target_size={list(target_size)} "
+            f"differs from template pageDimensions={list(template_page_size)} "
+            f"source={target_source}"
+        )
+
+    coordinate_space = str(meta_data.get("coordinate_space") or "").strip()
+    if not coordinate_space or target_source != "meta":
+        coordinate_space = (
+            f"canonical_{target_width}x{target_height}"
+            if target_source == "default"
+            else f"template_{target_width}x{target_height}"
+        )
 
     calib_path = CUSTOM_FORMS / f"{form_id}.calibration.json"
     calib_data = {
@@ -3981,7 +4880,8 @@ def calibrate_save(payload: dict = Body(...)):
         "areas": areas,
         "target_width": target_width,
         "target_height": target_height,
-        "coordinate_space": f"canonical_{target_width}x{target_height}",
+        "coordinate_space": coordinate_space,
+        "source": target_source,
     }
     calib_path.write_text(json.dumps(calib_data, indent=2, ensure_ascii=False), encoding="utf-8")
     return {
@@ -3993,5 +4893,6 @@ def calibrate_save(payload: dict = Body(...)):
         "area_count": len(areas),
         "target_width": target_width,
         "target_height": target_height,
-        "coordinate_space": f"canonical_{target_width}x{target_height}",
+        "coordinate_space": coordinate_space,
+        "source": target_source,
     }

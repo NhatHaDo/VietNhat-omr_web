@@ -1,8 +1,25 @@
 import { useState, useCallback, useRef, useEffect, useMemo } from "react";
-import AIGradingPage from "./ai_grading/AIGradingPage";
+import BubbleFirstLab from "./BubbleFirstLab";
 
 const API_BASE = process.env.REACT_APP_API_BASE || "http://localhost:8000";
 const API = API_BASE;
+const FONT_STACK = "'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, sans-serif";
+const VJU = {
+  text: "#333333",
+  charcoal: "#33373D",
+  crimson: "#CC3366",
+  deepCrimson: "#AB2523",
+  rose: "#F78DA7",
+  green: "#007F3E",
+  success: "#39B54A",
+  alert: "#CF2E2E",
+  warning: "#FCB900",
+  light: "#F2F2F2",
+  medium: "#7C7C7C",
+  border: "#D5D8DC",
+  divider: "#ABB8C3",
+  blue: "#066AAB",
+};
 
 const SECTIONS = {
   "Toán (Bắt buộc)": Array.from({ length: 15 }, (_, i) => `toan${String(i + 1).padStart(2, "0")}`),
@@ -16,6 +33,9 @@ const ALL_Q = Object.values(SECTIONS).flat();
 
 const normKey = k => String(k || "").trim().toLowerCase().replace(/(\d+)$/, (_, n) => String(parseInt(n)));
 const makeEmpty = (questions = ALL_Q) => Object.fromEntries(questions.map(q => [q, ""]));
+const uploadFileKey = file => `${file.name}:${file.size}:${file.lastModified}`;
+const originalImageUrlForRow = (jobId, row) =>
+  jobId && row?.file_id ? `${API}/jobs/${jobId}/original-images/${encodeURIComponent(row.file_id)}` : "";
 
 const expandFieldLabel = label => {
   const match = String(label || "").trim().match(/^(.*?)(\d+)\.\.(\d+)$/);
@@ -33,7 +53,7 @@ const expandFieldLabel = label => {
 };
 
 const FIELD_TYPE_OPTIONS = {
-  QTYPE_INT: { values: ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9"], direction: "vertical" },
+  QTYPE_INT: { values: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"], direction: "vertical" },
   QTYPE_INT_FROM_1: { values: ["1", "2", "3", "4", "5", "6", "7", "8", "9", "0"], direction: "vertical" },
   QTYPE_MCQ4: { values: ["A", "B", "C", "D"], direction: "horizontal" },
   QTYPE_MCQ5: { values: ["A", "B", "C", "D", "E"], direction: "horizontal" },
@@ -167,6 +187,18 @@ const makeFieldLabels = (prefix, start, count) => {
 
 const isIntFieldType = fieldType => ["QTYPE_INT", "QTYPE_INT_FROM_1"].includes(String(fieldType || ""));
 const isIntArea = area => isIntFieldType(area?.fieldType);
+const isNonAnswerSemanticArea = area => ["SBD", "CCCD", "MA_DE", "CA_THI", "MADE", "SOBAODANH"].includes(String(area?.semanticType || area?.blockName || "").toUpperCase());
+const isCompositeIntAnswerArea = area => (
+  area?.type === "omr"
+  && isIntArea(area)
+  && !isNonAnswerSemanticArea(area)
+  && area.excludeFromAnswerKey !== true
+);
+const compositeDigitLabelsForArea = area => {
+  const blockName = normKey(area?.blockName || area?.key || "digit").replace(/[^a-z0-9_]+/g, "_") || "digit";
+  const count = Math.max(1, physicalCountForArea(area));
+  return expandFieldLabel(`${blockName}_d1..${count}`);
+};
 const fixedPhysicalColsForArea = area => {
   const semanticType = String(area?.semanticType || "");
   if (semanticType === "MCQ4") return 4;
@@ -407,16 +439,23 @@ const answerSectionsFromAnswerFields = (answerFields = []) => {
     const options = Array.isArray(field?.options) && field.options.length
       ? field.options.map(opt => String(opt))
       : ["A", "B", "C", "D"];
-    questionOptions[key] = options;
+    questionOptions[key] = field?.inputType === "text" ? ["__TEXT__"] : options;
   });
   return { sections, questionOptions };
 };
 
 function classify(student, correct) {
   if (!student) return "empty";
-  if (student.length > 1) return "invalid";
   if (student === correct) return "correct";
+  if (student.length > 1 && correct.length <= 1 && /^[A-E]+$/.test(student)) return "invalid";
   return "wrong";
+}
+
+function scoreForState(state, scoringCfg) {
+  if (state === "correct") return scoringCfg.correct;
+  if (state === "wrong") return scoringCfg.wrong;
+  if (state === "invalid") return 0;
+  return scoringCfg.unanswered;
 }
 
 function analyzeErrors(rows, sections = SECTIONS) {
@@ -427,7 +466,7 @@ function analyzeErrors(rows, sections = SECTIONS) {
       qs.forEach((q, i) => {
         const nk = normKey(q);
         const val = (row[nk] || "").trim().toUpperCase();
-        if (val.length > 1) { invalidCount++; invalidQuestions.push({ sec, num: i + 1, val }); }
+        if (val.length > 1 && /^[A-E]+$/.test(val)) { invalidCount++; invalidQuestions.push({ sec, num: i + 1, val }); }
         else if (!val) { emptyCount++; emptyQuestions.push({ sec, num: i + 1 }); }
       });
     });
@@ -438,10 +477,6 @@ function analyzeErrors(rows, sections = SECTIONS) {
             emptyCount >= 2 ? "low" : "ok";
     return { ...row, invalidCount, emptyCount, invalidQuestions, emptyQuestions, severity };
   });
-}
-
-function authHeaders(token) {
-  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 function AuthPage({ onAuth }) {
@@ -477,7 +512,7 @@ function AuthPage({ onAuth }) {
       <form onSubmit={submit} style={{ width: "100%", maxWidth: 420, background: "#fff", border: "1px solid #d8e1ec", borderRadius: 12, padding: 24, boxShadow: "0 10px 30px #0001" }}>
         <div style={{ marginBottom: 20 }}>
           <div style={{ fontSize: 22, fontWeight: 800, color: "#1f2937" }}>VJU OMR</div>
-          <div style={{ fontSize: 13, color: "#667085", marginTop: 4 }}>{mode === "login" ? "Đăng nhập để quản lý kỳ thi và chấm bài" : "Tạo tài khoản giáo viên"}</div>
+          <div style={{ fontSize: 13, color: "#667085", marginTop: 4 }}>{mode === "login" ? "Đăng nhập để chấm bài" : "Tạo tài khoản giáo viên"}</div>
         </div>
         {mode === "register" && (
           <label style={S.authLabel}>
@@ -505,359 +540,170 @@ function AuthPage({ onAuth }) {
   );
 }
 
-function ExamManagementTab({ token }) {
-  const emptyForm = { name: "", subject: "", grade_level: "", question_count: 40, max_score: 10, description: "" };
-  const [exams, setExams] = useState([]);
-  const [form, setForm] = useState(emptyForm);
-  const [editingId, setEditingId] = useState("");
-  const [loading, setLoading] = useState(false);
-  const [status, setStatus] = useState("");
-
-  const loadExams = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetch(`${API}/exams`, { headers: authHeaders(token) });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không tải được danh sách kỳ thi");
-      setExams(data.exams || []);
-    } catch (err) {
-      setStatus(err.message);
-    } finally {
-      setLoading(false);
-    }
-  }, [token]);
-
+function DashboardShell({
+  tab,
+  setTab,
+  images,
+  filledCount,
+  errorCount,
+  ALL_Q,
+  user,
+  onLogout,
+  result,
+  exams = [],
+  selectedTemplateLabel,
+  templateMode,
+  children,
+}) {
+  const [isScrolled, setIsScrolled] = useState(false);
   useEffect(() => {
-    loadExams();
-  }, [loadExams]);
-
-  const setField = (key, value) => setForm(prev => ({ ...prev, [key]: value }));
-  const resetForm = () => {
-    setForm(emptyForm);
-    setEditingId("");
-  };
-
-  const saveExam = async e => {
-    e.preventDefault();
-    setStatus("Đang lưu kỳ thi...");
-    try {
-      const res = await fetch(`${API}/exams${editingId ? `/${editingId}` : ""}`, {
-        method: editingId ? "PUT" : "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders(token) },
-        body: JSON.stringify(form),
+    let frame = 0;
+    const updateScrolled = () => {
+      frame = 0;
+      const y = window.scrollY || 0;
+      setIsScrolled(prev => {
+        if (!prev && y > 32) return true;
+        if (prev && y < 8) return false;
+        return prev;
       });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không lưu được kỳ thi");
-      setStatus(editingId ? "Đã cập nhật kỳ thi." : "Đã tạo kỳ thi mới.");
-      resetForm();
-      loadExams();
-    } catch (err) {
-      setStatus(err.message);
-    }
-  };
-
-  const editExam = exam => {
-    setEditingId(exam.id);
-    setForm({
-      name: exam.name || "",
-      subject: exam.subject || "",
-      grade_level: exam.grade_level || "",
-      question_count: exam.question_count || 40,
-      max_score: exam.max_score || 10,
-      description: exam.description || "",
-    });
-    window.scrollTo({ top: 0, behavior: "smooth" });
-  };
-
-  const deleteExam = async exam => {
-    if (!window.confirm(`Xóa kỳ thi "${exam.name}"?`)) return;
-    setStatus("Đang xóa kỳ thi...");
-    try {
-      const res = await fetch(`${API}/exams/${exam.id}`, { method: "DELETE", headers: authHeaders(token) });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.detail || "Không xóa được kỳ thi");
-      setStatus("Đã xóa kỳ thi.");
-      loadExams();
-    } catch (err) {
-      setStatus(err.message);
-    }
-  };
-
-  const downloadSheet = async exam => {
-    setStatus("Đang tạo PDF mẫu phiếu...");
-    try {
-      const res = await fetch(`${API}/exams/${exam.id}/sheet.pdf`, { headers: authHeaders(token) });
-      if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.detail || "Không tải được PDF");
-      }
-      const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = `${exam.name || "phieu_thi"}_phieu_thi.pdf`;
-      a.click();
-      URL.revokeObjectURL(url);
-      setStatus("Đã tạo PDF mẫu phiếu.");
-    } catch (err) {
-      setStatus(err.message);
-    }
-  };
-
-  return (
-    <div>
-      <form onSubmit={saveExam} style={{ ...S.section, background: "#f8faff", borderColor: "#d0e4f7" }}>
-        <h3 style={{ ...S.secTitle, color: "#1f4e79" }}>{editingId ? "Cập nhật kỳ thi" : "Tạo kỳ thi mới"}</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
-          <label style={S.formLabel}>Tên kỳ thi<input style={S.textIn} value={form.name} onChange={e => setField("name", e.target.value)} required /></label>
-          <label style={S.formLabel}>Môn học<input style={S.textIn} value={form.subject} onChange={e => setField("subject", e.target.value)} required /></label>
-          <label style={S.formLabel}>Khối lớp<input style={S.textIn} value={form.grade_level} onChange={e => setField("grade_level", e.target.value)} required /></label>
-          <label style={S.formLabel}>Số câu hỏi<input style={S.textIn} type="number" min="1" value={form.question_count} onChange={e => setField("question_count", e.target.value)} required /></label>
-          <label style={S.formLabel}>Thang điểm<input style={S.textIn} type="number" min="0.25" step="0.25" value={form.max_score} onChange={e => setField("max_score", e.target.value)} required /></label>
-        </div>
-        <label style={{ ...S.formLabel, marginTop: 12 }}>Ghi chú<textarea style={{ ...S.textIn, minHeight: 70, resize: "vertical" }} value={form.description} onChange={e => setField("description", e.target.value)} /></label>
-        <div style={S.actions}>
-          <button style={S.btnPrimary}>{editingId ? "Lưu thay đổi" : "Tạo kỳ thi"}</button>
-          {editingId && <button type="button" style={S.btnSecondary} onClick={resetForm}>Hủy sửa</button>}
-        </div>
-      </form>
-
-      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", margin: "18px 0 10px", gap: 10 }}>
-        <h3 style={{ margin: 0, color: "#1f2937" }}>Lịch sử kỳ thi đã chấm</h3>
-        <button style={S.btnSmall} onClick={loadExams}>Tải lại</button>
-      </div>
-      {status && <div style={{ marginBottom: 12, color: status.startsWith("Đã") ? "#276221" : "#9c0006", fontSize: 13 }}>{status}</div>}
-      {loading ? (
-        <div style={{ padding: 30, textAlign: "center", color: "#667085" }}>Đang tải...</div>
-      ) : exams.length ? (
-        <div style={{ overflowX: "auto" }}>
-          <table style={S.table}>
-            <thead><tr>{["Tên", "Môn", "Khối", "Số câu", "Thang điểm", "Cập nhật", "Thao tác"].map(h => <th key={h} style={S.th}>{h}</th>)}</tr></thead>
-            <tbody>
-              {exams.map((exam, i) => (
-                <tr key={exam.id} style={i % 2 ? S.trOdd : S.trEven}>
-                  <td style={{ ...S.td, textAlign: "left", fontWeight: 700 }}>{exam.name}</td>
-                  <td style={S.td}>{exam.subject}</td>
-                  <td style={S.td}>{exam.grade_level}</td>
-                  <td style={S.td}>{exam.question_count}</td>
-                  <td style={S.td}>{exam.max_score}</td>
-                  <td style={S.td}>{exam.updated_at || exam.created_at}</td>
-                  <td style={{ ...S.td, minWidth: 220 }}>
-                    <button style={S.btnView} onClick={() => downloadSheet(exam)}>
-                      Tải PDF
-                    </button>
-                    <button style={{ ...S.btnView, marginLeft: 6 }} onClick={() => editExam(exam)}>Sửa</button>
-                    <button style={{ ...S.btnDelete, marginLeft: 6 }} onClick={() => deleteExam(exam)}>Xóa</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      ) : (
-        <div style={{ padding: 30, textAlign: "center", color: "#667085", border: "1px dashed #c8d4e3", borderRadius: 10 }}>Chưa có kỳ thi nào.</div>
-      )}
-    </div>
-  );
-}
-
-function Header({ tab, setTab, images, filledCount, errorCount, ALL_Q, user, onLogout }) {
-  const [scrolled, setScrolled] = useState(false);
-
-  useEffect(() => {
-    const onScroll = () => setScrolled(window.scrollY > 40);
-    window.addEventListener("scroll", onScroll);
-    return () => window.removeEventListener("scroll", onScroll);
+    };
+    const onScroll = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(updateScrolled);
+    };
+    updateScrolled();
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      window.removeEventListener("scroll", onScroll);
+      if (frame) window.cancelAnimationFrame(frame);
+    };
   }, []);
-
-  const TABS = [
-    ["exams", "🗓️ Kỳ Thi"],
-    ["upload", "📁 Upload Ảnh"],
-    ["key", "✏️ Đáp Án"],
-    ["result", "📊 Kết Quả"],
-    ["errors", "⚠️ Kiểm tra & Sửa"],
+  const topNavItems = [
+    ["dashboard", "Dashboard"],
+    ["exams", "Kỳ thi"],
+    ["upload", "Upload & Chấm phiếu"],
+    ["result", "Kết quả"],
+    ["errors", "Kiểm tra lỗi"],
+    ["key", "Answer Key"],
+    ["forms", "Template phiếu"],
     ["ocr", "OCR/QR"],
-    ["forms", "🗂️ Mẫu Phiếu"],
-    ["ai", "🤖 Chấm bằng AI"],
-    ["detect", "⚙️ Detection"],
+    ["bubbleFirst", "Bubble Lab"],
+    ["detect", "Detection"],
   ];
-
+  const workflowItems = [
+    ["dashboard", "Dashboard"],
+    ["exams", "Kỳ thi"],
+    ["upload", "Upload & Chấm phiếu"],
+    ["result", "Kết quả"],
+    ["errors", "Kiểm tra lỗi"],
+    ["key", "Answer Key"],
+    ["forms", "Template phiếu"],
+    ["ocr", "OCR/QR"],
+    ["bubbleFirst", "Bubble Lab"],
+    ["detect", "Detection"],
+  ];
+  const t = {
+    dashboard: { title: "Dashboard", sub: "Tổng quan kỳ thi, phiếu đã chấm và các mục cần kiểm tra" },
+    exams: { title: "Kỳ thi", sub: "Quản lý kỳ thi, môn học, lớp và thông tin giảng viên" },
+    upload: { title: "Upload & Chấm phiếu", sub: "Chọn kỳ thi, upload PDF/PNG/JPG và chấm bằng pipeline OMR hiện có" },
+    key: { title: "Answer Key", sub: "Nhập đáp án đúng, import/export JSON và thiết lập thang điểm" },
+    result: { title: "Kết quả & Export", sub: "Xem điểm, ảnh detect, tải Excel/CSV và chấm lại khi cần" },
+    errors: { title: "Kiểm tra & Sửa lỗi", sub: "Rà soát Empty, Multiple/Invalid và lưu correction để rescore" },
+    ocr: { title: "OCR/QR & Define Areas", sub: "Form builder, define areas và calibration wizard cho custom template" },
+    forms: { title: "Template phiếu", sub: "Load, preview, đổi tên, nhân bản hoặc xóa custom form" },
+    bubbleFirst: { title: "Bubble First Lab", sub: "Debug bubble-first detector độc lập với flow chấm chính" },
+    detect: { title: "Detection Settings", sub: "Tinh chỉnh threshold/alignment hiện có" },
+  }[tab] || { title: "VJU OMR", sub: "Hệ thống chấm phiếu trắc nghiệm tự động" };
+  const badgeFor = id => (
+    id === "exams" && exams?.length > 0 ? exams.length :
+    id === "upload" && images.length > 0 ? images.length :
+      id === "key" && filledCount > 0 ? `${filledCount}/${ALL_Q.length}` :
+        id === "errors" && errorCount > 0 ? errorCount :
+          id === "result" && result?.count ? result.count :
+            null
+  );
   return (
-    <header style={{
-      position: "sticky",
-      top: 0,
-      zIndex: 200,
-      transition: "background 0.35s ease, box-shadow 0.35s ease",
-      background: scrolled
-        ? "linear-gradient(135deg, #7f0000 0%, #b71c1c 60%, #c62828 100%)"
-        : "linear-gradient(135deg, #b71c1c 0%, #c62828 60%, #e53935 100%)",
-      boxShadow: scrolled ? "0 4px 24px #0005" : "0 2px 8px #0002",
-    }}>
-      <div style={{
-        borderBottom: "1px solid rgba(255,255,255,0.15)",
-        padding: "10px 32px",
-        display: "flex",
-        alignItems: "center",
-        gap: 16,
-        transition: "padding 0.3s ease",
-        ...(scrolled ? { padding: "6px 32px" } : {}),
-      }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 14 }}>
-          <div style={{
-            width: scrolled ? 36 : 48,
-            height: scrolled ? 36 : 48,
-            borderRadius: "50%",
-            background: "rgba(255,255,255,0.15)",
-            border: "2px solid rgba(255,255,255,0.4)",
-            display: "flex", alignItems: "center", justifyContent: "center",
-            fontSize: scrolled ? 18 : 24,
-            transition: "all 0.3s ease",
-            flexShrink: 0,
-            overflow: "hidden",
-          }}>
+    <div style={S.dashboardShell}>
+      <div style={{ ...S.stickyChrome, ...(isScrolled ? S.stickyChromeScrolled : {}) }}>
+      <header style={S.institutionHeader}>
+        <div style={S.brandBlock}>
+          <div style={S.brandLogo}>
             <img
               src="/logo192.png"
               alt="VJU"
               style={{ width: "100%", height: "100%", objectFit: "cover", borderRadius: "50%" }}
-              onError={e => { e.target.style.display = "none"; e.target.parentNode.innerText = "🎓"; }}
+              onError={e => { e.target.style.display = "none"; e.target.parentNode.innerText = "V"; }}
             />
           </div>
           <div>
-            <div style={{
-              color: "#fff",
-              fontWeight: 800,
-              fontSize: scrolled ? 14 : 17,
-              letterSpacing: "0.02em",
-              lineHeight: 1.2,
-              transition: "font-size 0.3s ease",
-              fontFamily: "'Georgia', serif",
-            }}>
-              TRƯỜNG ĐẠI HỌC VIỆT NHẬT
-            </div>
-            <div style={{
-              color: "rgba(255,255,255,0.8)",
-              fontSize: scrolled ? 10 : 11,
-              letterSpacing: "0.08em",
-              transition: "font-size 0.3s ease",
-            }}>
-              VNU VIETNAM JAPAN UNIVERSITY
-            </div>
+            <div style={S.brandTitle}>TRƯỜNG ĐẠI HỌC VIỆT NHẬT</div>
+            <div style={S.brandSub}>VNU Vietnam Japan University</div>
           </div>
         </div>
-
+        <div style={S.headerDivider} />
+        <div style={S.headerTitle}>Hệ thống chấm phiếu thi trắc nghiệm tự động</div>
         <div style={{ flex: 1 }} />
-
-        <div style={{
-          color: "rgba(255,255,255,0.9)",
-          fontSize: scrolled ? 12 : 13,
-          fontWeight: 600,
-          letterSpacing: "0.04em",
-          textAlign: "right",
-          transition: "all 0.3s",
-        }}>
-          HỆ THỐNG CHẤM PHIẾU TRẮC NGHIỆM
+        <div style={S.headerUser}>
+          <div style={S.userAvatar}>{String(user?.name || user?.email || "GV").slice(0, 2).toUpperCase()}</div>
+          <span style={S.headerUserName}>{user?.name || user?.email}</span>
+          <button type="button" onClick={onLogout} style={S.headerLogout}>Đăng xuất</button>
         </div>
-      </div>
-
-      <nav style={{
-        display: "flex",
-        padding: "0 32px",
-        gap: 2,
-        alignItems: "center",
-        overflowX: "auto",
-      }}>
-        {TABS.map(([id, lb]) => {
-          const isActive = tab === id;
-          const badge =
-            id === "upload" && images.length > 0 ? images.length :
-              id === "key" && filledCount > 0 ? `${filledCount}/${ALL_Q.length}` :
-                id === "errors" && errorCount > 0 ? errorCount :
-                  null;
-
+      </header>
+      <nav style={S.primaryNav}>
+        {topNavItems.map(([id, label]) => {
+          const active = tab === id;
+          const badge = badgeFor(id);
           return (
             <button
               key={id}
+              type="button"
               onClick={() => setTab(id)}
-              style={{
-                padding: "11px 18px",
-                background: isActive ? "rgba(255,255,255,0.2)" : "transparent",
-                color: isActive ? "#fff" : "rgba(255,255,255,0.75)",
-                border: "none",
-                borderBottom: isActive ? "3px solid #fff" : "3px solid transparent",
-                cursor: "pointer",
-                fontWeight: isActive ? 700 : 500,
-                fontSize: 13,
-                letterSpacing: "0.01em",
-                transition: "all 0.2s",
-                position: "relative",
-                whiteSpace: "nowrap",
-              }}
-              onMouseEnter={e => { if (!isActive) e.currentTarget.style.background = "rgba(255,255,255,0.1)"; }}
-              onMouseLeave={e => { if (!isActive) e.currentTarget.style.background = "transparent"; }}
+              style={{ ...S.primaryNavItem, ...(active ? S.primaryNavItemActive : {}) }}
             >
-              {lb}
-              {badge !== null && (
-                <span style={{
-                  marginLeft: 6,
-                  background: id === "errors" ? "#ff6f00" : "rgba(255,255,255,0.3)",
-                  color: "#fff",
-                  borderRadius: 10,
-                  padding: "1px 7px",
-                  fontSize: 11,
-                  fontWeight: 700,
-                }}>
-                  {badge}
-                </span>
-              )}
+              {label}
+              {badge !== null && <span style={S.topBadge}>{badge}</span>}
             </button>
           );
         })}
-        <div style={{ flex: 1 }} />
-        <div style={{ display: "flex", alignItems: "center", gap: 8, paddingLeft: 12, color: "#fff", whiteSpace: "nowrap" }}>
-          <span style={{ fontSize: 12, opacity: 0.9 }}>{user?.name || user?.email}</span>
-          <button
-            onClick={onLogout}
-            style={{ background: "rgba(255,255,255,0.14)", color: "#fff", border: "1px solid rgba(255,255,255,0.35)", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontWeight: 700, fontSize: 12 }}
-          >
-            Đăng xuất
-          </button>
-        </div>
       </nav>
-    </header>
-  );
-}
-
-function PageHero({ tab }) {
-  const titles = {
-    exams: { icon: "🗓️", title: "Quản Lý Kỳ Thi", sub: "Tạo kỳ thi, tải mẫu phiếu PDF và xem lại lịch sử" },
-    upload: { icon: "📁", title: "Upload Ảnh Phiếu Thi", sub: "Kéo thả hoặc chọn ảnh phiếu trắc nghiệm để bắt đầu" },
-    key: { icon: "✏️", title: "Nhập Đáp Án", sub: "Điền đáp án đúng và thiết lập thang điểm" },
-    result: { icon: "📊", title: "Kết Quả Chấm Điểm", sub: "Xem điểm số và thống kê chi tiết" },
-    errors: { icon: "⚠️", title: "Kiểm Tra & Sửa Lỗi", sub: "Rà soát và chỉnh sửa phiếu có vấn đề" },
-    ocr: { icon: "OCR", title: "OCR / QR", sub: "Đọc vùng chữ và mã QR từ phiếu đã upload" },
-    forms: { icon: "🗂️", title: "Quản Lý Mẫu Phiếu", sub: "Load, đổi tên, nhân bản hoặc xóa custom form" },
-    ai: { icon: "🤖", title: "Chấm Bằng AI", sub: "Dùng Gemini Vision để đọc bubble trong luồng riêng" },
-    detect: { icon: "⚙️", title: "Cài Đặt Detection", sub: "Tinh chỉnh tham số nhận dạng bubble" },
-  };
-  const t = titles[tab] || titles.upload;
-  return (
-    <div style={{
-      background: "linear-gradient(180deg, #fff5f5 0%, #fff 100%)",
-      borderBottom: "1px solid #f2b8b8",
-      padding: "24px 32px 20px",
-      marginBottom: 0,
-    }}>
-      <div style={{ maxWidth: 1200, margin: "0 auto" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <span style={{ fontSize: 28 }}>{t.icon}</span>
-          <div>
-            <h1 style={{ margin: 0, fontSize: 20, fontWeight: 800, color: "#7f0000", fontFamily: "'Georgia', serif" }}>
-              {t.title}
-            </h1>
-            <p style={{ margin: "3px 0 0", fontSize: 13, color: "#888" }}>{t.sub}</p>
+      </div>
+      <div style={S.dashboardWorkspace}>
+        <aside style={S.contextRail}>
+          <div style={S.contextBlock}>
+            <div style={S.contextTitle}>Điều hướng</div>
+            {workflowItems.map(([id, label]) => {
+              const active = tab === id;
+              const badge = badgeFor(id);
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setTab(id)}
+                  style={{ ...S.workflowItem, ...(active ? S.workflowItemActive : {}) }}
+                >
+                  <span>{label}</span>
+                  {badge !== null && <span style={S.workflowBadge}>{badge}</span>}
+                </button>
+              );
+            })}
           </div>
+        </aside>
+        <div style={S.dashboardMain}>
+        <header style={S.topbar}>
+          <div>
+            <div style={S.topbarKicker}>Hệ thống chấm phiếu thi trắc nghiệm tự động</div>
+            <h1 style={S.pageTitle}>{t.title}</h1>
+            <div style={S.pageSub}>{t.sub}</div>
+          </div>
+        </header>
+        <main style={S.contentArea}>{children}</main>
         </div>
       </div>
+      <footer style={S.statusFooter}>
+        <span style={{ color: VJU.success }}>● Frontend ready</span>
+        <span style={{ color: VJU.warning }}>● Backend status depends on API</span>
+        <span>VJU OMR System v0.1</span>
+      </footer>
     </div>
   );
 }
@@ -865,21 +711,62 @@ function PageHero({ tab }) {
 // ── Modal chi tiết ───────────────────────────────────────────────────────────
 // allowEdit=true → sửa được wrong + invalid + empty
 // câu "correct" (đúng) KHÔNG thể sửa — tránh click nhầm
-function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit, sections = SECTIONS, scoring }) {
-  const merged = { ...answers, ...corrections };
+function DetailModal({
+  row,
+  answers,
+  corrections,
+  onCorrect,
+  onClose,
+  allowEdit,
+  sections = SECTIONS,
+  scoring,
+  originalImageUrl = "",
+  onSave,
+  onReset,
+  onUndo,
+  canUndo = false,
+  hasUnsavedChanges = false,
+  saving = false,
+}) {
+  const [activeImageTab, setActiveImageTab] = useState("checked");
+  const [originalImageMissing, setOriginalImageMissing] = useState(false);
+  const checkedImageUrl = row.checked_image ? `data:image/jpeg;base64,${row.checked_image}` : "";
+  const requestClose = () => {
+    if (hasUnsavedChanges && !window.confirm("Bạn có thay đổi chưa lưu. Đóng mà không lưu?")) return;
+    onClose();
+  };
+
+  useEffect(() => {
+    setActiveImageTab("checked");
+    setOriginalImageMissing(false);
+  }, [row?.file_id, originalImageUrl]);
 
   const allQs = Object.entries(sections).flatMap(([sec, qs]) =>
     qs.map((q, i) => {
       const nk = normKey(q);
-      const student = (row[nk] || "").trim().toUpperCase();
-      const correct = (merged[nk] || "").toUpperCase();
+      const baseStudent = (row[nk] || "").trim().toUpperCase();
+      const hasCorrection = corrections && Object.prototype.hasOwnProperty.call(corrections, nk);
+      const hasSavedCorrection = row.manual_corrections && Object.prototype.hasOwnProperty.call(row.manual_corrections, nk);
+      const student = (hasCorrection ? corrections[nk] : baseStudent || "").trim().toUpperCase();
+      const correct = (answers[nk] || answers[q] || "").toUpperCase();
       const questionNo = q.match(/\d+$/)?.[0];
-      return { sec, q, nk, i: questionNo ? parseInt(questionNo, 10) : i + 1, student, correct, status: classify(student, correct) };
+      return {
+        sec,
+        q,
+        nk,
+        i: questionNo ? parseInt(questionNo, 10) : i + 1,
+        baseStudent,
+        student,
+        correct,
+        status: classify(student, correct),
+        baseStatus: classify(baseStudent, correct),
+        hasSavedCorrection,
+      };
     })
   );
   const counts = allQs.reduce((a, q) => ({ ...a, [q.status]: (a[q.status] || 0) + 1 }), {});
   const detailTotal = scoring
-    ? allQs.reduce((sum, q) => sum + (q.status === "correct" ? scoring.correct : q.status === "wrong" ? scoring.wrong : scoring.unanswered), 0)
+    ? allQs.reduce((sum, q) => sum + scoreForState(q.status, scoring), 0)
     : parseFloat(row.TOTAL || 0);
   const sbd = [1, 2, 3, 4].map(j => row[`sbd${j}`] || "").join("");
   const made = [1, 2, 3].map(j => row[`made${j}`] || "").join("");
@@ -894,7 +781,7 @@ function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit,
   ].filter(([, value]) => value);
 
   return (
-    <div style={S.overlay} onClick={onClose}>
+    <div style={S.overlay} onClick={requestClose}>
       <div style={S.modal} onClick={e => e.stopPropagation()}>
         <div style={S.mHead}>
           <div>
@@ -921,7 +808,37 @@ function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit,
               )}
             </div>
           </div>
-          <button style={S.closeBtn} onClick={onClose}>✕</button>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
+            {allowEdit && (
+              <>
+                <button
+                  type="button"
+                  style={{ ...S.btnSmall, background: hasUnsavedChanges ? "#1f7a3a" : "#e9ecef", color: hasUnsavedChanges ? "#fff" : "#777" }}
+                  disabled={!hasUnsavedChanges || saving}
+                  onClick={onSave}
+                >
+                  {saving ? "Đang lưu..." : "💾 Lưu"}
+                </button>
+                <button
+                  type="button"
+                  style={S.btnSmall}
+                  disabled={!canUndo || saving}
+                  onClick={onUndo}
+                >
+                  ↶ Undo
+                </button>
+                <button
+                  type="button"
+                  style={{ ...S.btnSmall, borderColor: "#b22222", color: "#b22222" }}
+                  disabled={saving}
+                  onClick={onReset}
+                >
+                  ↩ Reset
+                </button>
+              </>
+            )}
+            <button style={S.closeBtn} onClick={requestClose}>✕</button>
+          </div>
         </div>
 
         <div style={S.mBody}>
@@ -941,7 +858,7 @@ function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit,
           </div>
 
           <div style={S.mCols}>
-            <div style={{ flex: "0 0 460px", minWidth: 0 }}>
+            <div style={S.modalAnswerPane}>
               <h4 style={S.mSubTitle}>
                 Chi tiết từng câu
                 {allowEdit && (
@@ -956,7 +873,7 @@ function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit,
                   <div key={sec} style={{ marginBottom: 14 }}>
                     <div style={{ fontSize: 12, fontWeight: 700, color: "#555", marginBottom: 6 }}>{sec}</div>
                     <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
-                      {secQs.map(({ q, nk, i, student, correct, status }) => {
+                      {secQs.map(({ q, nk, i, baseStudent, student, correct, status, baseStatus, hasSavedCorrection }) => {
                         const c = {
                           correct: { bg: "#c6efce", bd: "#4caf50", tx: "#276221" },
                           wrong: { bg: "#ffc7ce", bd: "#f44336", tx: "#9c0006" },
@@ -964,11 +881,11 @@ function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit,
                           invalid: { bg: "#f4ccff", bd: "#9c27b0", tx: "#6a0dad" },
                         }[status];
 
-                        const isEditable = allowEdit && status !== "correct";
                         const hasCorrection = corrections && Object.prototype.hasOwnProperty.call(corrections, nk);
+                        const isEditable = allowEdit && (baseStatus !== "correct" || hasCorrection || hasSavedCorrection);
                         const corrected = hasCorrection ? corrections[nk] : undefined;
                         const displayValue = hasCorrection ? corrected : student;
-                        const originalInvalid = student.length > 1 ? student : "";
+                        const originalInvalid = baseStudent.length > 1 ? baseStudent : "";
 
                         return (
                           <div key={q} style={{
@@ -1021,16 +938,43 @@ function DetailModal({ row, answers, corrections, onCorrect, onClose, allowEdit,
               })}
             </div>
 
-            <div style={{ flex: 1, minWidth: 260 }}>
-              <h4 style={S.mSubTitle}>Phiếu đã nhận dạng</h4>
-              {row.checked_image
-                ? <img src={`data:image/jpeg;base64,${row.checked_image}`}
+            <div style={S.modalImagePane}>
+              <h4 style={S.mSubTitle}>Phiếu đã chấm</h4>
+              <div style={S.imageTabs}>
+                <button
+                  type="button"
+                  onClick={() => setActiveImageTab("checked")}
+                  style={{ ...S.imageTab, ...(activeImageTab === "checked" ? S.imageTabActive : {}) }}
+                >
+                  Phiếu đã chấm
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setActiveImageTab("original")}
+                  style={{ ...S.imageTab, ...(activeImageTab === "original" ? S.imageTabActive : {}) }}
+                >
+                  Phiếu gốc
+                </button>
+              </div>
+              {activeImageTab === "checked" && checkedImageUrl
+                ? <img src={checkedImageUrl}
                   alt="Phiếu đã chấm"
-                  style={{ width: "100%", borderRadius: 8, border: "1px solid #ddd", boxShadow: "0 2px 8px #0002" }} />
-                : <div style={{ textAlign: "center", padding: 40, color: "#aaa", background: "#f9f9f9", borderRadius: 8 }}>
+                  style={S.detectImage} />
+                : activeImageTab === "checked" ? <div style={{ textAlign: "center", padding: 40, color: "#aaa", background: "#f9f9f9", borderRadius: 8 }}>
                   <div style={{ fontSize: 32 }}>🖼️</div>
                   <p style={{ margin: "8px 0 0" }}>Không tìm thấy ảnh đã xử lý</p>
                 </div>
+                  : originalImageUrl && !originalImageMissing
+                    ? <img
+                      src={originalImageUrl}
+                      alt="Phiếu gốc"
+                      style={S.detectImage}
+                      onError={() => setOriginalImageMissing(true)}
+                    />
+                    : <div style={{ textAlign: "center", padding: 40, color: "#aaa", background: "#f9f9f9", borderRadius: 8 }}>
+                      <div style={{ fontSize: 32 }}>🖼️</div>
+                      <p style={{ margin: "8px 0 0" }}>Không tìm thấy ảnh gốc</p>
+                    </div>
               }
             </div>
           </div>
@@ -1056,10 +1000,12 @@ function SeverityBadge({ severity }) {
 }
 
 // ── Tab: Kiểm tra & Sửa — hiện TẤT CẢ phiếu, lọc được ─────────────────────
-function ErrorCheckTab({ result, answers, onSaveCorrections, sections = SECTIONS, scoring }) {
+function ErrorCheckTab({ result, answers, onSaveCorrections, onResetCorrections, sections = SECTIONS, scoring }) {
   const [filter, setFilter] = useState("all");
   const [detailRow, setDetailRow] = useState(null);
   const [corrections, setCorrections] = useState({});
+  const [editHistory, setEditHistory] = useState({});
+  const [savingFileId, setSavingFileId] = useState("");
   const [saved, setSaved] = useState({});
 
   if (!result) return (
@@ -1079,6 +1025,10 @@ function ErrorCheckTab({ result, answers, onSaveCorrections, sections = SECTIONS
         analyzed.filter(r => r.severity === filter);
 
   const handleCorrect = (fileId, nk, val) => {
+    setEditHistory(prev => ({
+      ...prev,
+      [fileId]: [...(prev[fileId] || []), { ...(corrections[fileId] || {}) }]
+    }));
     setCorrections(prev => ({
       ...prev,
       [fileId]: { ...(prev[fileId] || {}), [nk]: val }
@@ -1091,19 +1041,62 @@ function ErrorCheckTab({ result, answers, onSaveCorrections, sections = SECTIONS
     if (!Object.keys(corr).length) return;
 
     try {
+      setSavingFileId(fileId);
       const updatedRow = await onSaveCorrections(row.__rowIndex, corr);
       setCorrections(prev => {
         const next = { ...prev };
         delete next[fileId];
         return next;
       });
-      if (detailRow?.file_id === fileId) setDetailRow(updatedRow);
+      setEditHistory(prev => ({ ...prev, [fileId]: [] }));
+      if (detailRow?.file_id === fileId) setDetailRow({ ...updatedRow, __rowIndex: row.__rowIndex });
       setSaved(prev => ({ ...prev, [fileId]: true }));
       setTimeout(() => setSaved(prev => ({ ...prev, [fileId]: false })), 2000);
     } catch {
       setSaved(prev => ({ ...prev, [fileId]: false }));
+    } finally {
+      setSavingFileId("");
     }
   };
+
+  const handleUndo = (fileId) => {
+    const history = editHistory[fileId] || [];
+    if (!history.length) return;
+    const previous = history[history.length - 1] || {};
+    setCorrections(prev => {
+      const next = { ...prev };
+      if (Object.keys(previous).length) next[fileId] = previous;
+      else delete next[fileId];
+      return next;
+    });
+    setEditHistory(prev => ({ ...prev, [fileId]: history.slice(0, -1) }));
+  };
+
+  const handleReset = async (row) => {
+    const fileId = row.file_id;
+    const hasDraft = Object.keys(corrections[fileId] || {}).length > 0;
+    if (hasDraft && !window.confirm("Có thay đổi chưa lưu. Reset về kết quả chấm tự động gốc?")) return;
+    if (!window.confirm(`Reset phiếu ${fileId || row.__rowIndex + 1} về kết quả tự động ban đầu?`)) return;
+    try {
+      setSavingFileId(fileId);
+      const updatedRow = await onResetCorrections(row.__rowIndex);
+      setCorrections(prev => {
+        const next = { ...prev };
+        delete next[fileId];
+        return next;
+      });
+      setEditHistory(prev => ({ ...prev, [fileId]: [] }));
+      if (detailRow?.file_id === fileId) setDetailRow({ ...updatedRow, __rowIndex: row.__rowIndex });
+      setSaved(prev => ({ ...prev, [fileId]: true }));
+      setTimeout(() => setSaved(prev => ({ ...prev, [fileId]: false })), 2000);
+    } catch {
+      setSaved(prev => ({ ...prev, [fileId]: false }));
+    } finally {
+      setSavingFileId("");
+    }
+  };
+
+  const closeDetail = () => setDetailRow(null);
 
   return (
     <div>
@@ -1218,8 +1211,15 @@ function ErrorCheckTab({ result, answers, onSaveCorrections, sections = SECTIONS
           corrections={corrections[detailRow.file_id] || {}}
           sections={sections}
           scoring={scoring}
+          originalImageUrl={originalImageUrlForRow(result?.job_id, detailRow)}
           onCorrect={(nk, val) => handleCorrect(detailRow.file_id, nk, val)}
-          onClose={() => setDetailRow(null)}
+          onSave={() => handleSave(detailRow)}
+          onReset={() => handleReset(detailRow)}
+          onUndo={() => handleUndo(detailRow.file_id)}
+          canUndo={(editHistory[detailRow.file_id] || []).length > 0}
+          hasUnsavedChanges={Object.keys(corrections[detailRow.file_id] || {}).length > 0}
+          saving={savingFileId === detailRow.file_id}
+          onClose={closeDetail}
           allowEdit={true}
         />
       )}
@@ -1630,15 +1630,30 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   };
 
   useEffect(() => {
-    fetch(`${API}/ocr-areas`)
-      .then(res => res.json())
-      .then(data => setAreas(normalizeAreaGeometry(data.areas || [])))
-      .catch(() => setStatus("Không tải được cấu hình vùng."));
+    if (activeCustomFormId && activeCustomFormId !== "default") {
+      fetch(`${API}/custom-forms/${activeCustomFormId}`)
+        .then(res => res.json())
+        .then(data => {
+          const loadedAreas = normalizeAreaGeometry(data.areas || []);
+          setAreas(loadedAreas);
+          setSelectedAreaKey(loadedAreas[0] ? areaStableKey(loadedAreas[0]) : "");
+          setFormName(data.name || activeCustomFormId);
+          setActiveBuilderFormId(activeCustomFormId);
+          setAreasStaleAfterCalibration(false);
+          setStatus(`Đã load vùng của custom form: ${data.name || activeCustomFormId}`);
+        })
+        .catch(() => setStatus(`Không tải được vùng của custom form ${activeCustomFormId}.`));
+    } else {
+      fetch(`${API}/ocr-areas`)
+        .then(res => res.json())
+        .then(data => setAreas(normalizeAreaGeometry(data.areas || [])))
+        .catch(() => setStatus("Không tải được cấu hình vùng."));
+    }
     fetch(`${API}/ocr-status`)
       .then(res => res.json())
       .then(data => setOcrStatus(data))
       .catch(() => setOcrStatus({ paddleocr: false, message: "Không kiểm tra được OCR backend" }));
-  }, [normalizeAreaGeometry]);
+  }, [activeCustomFormId, normalizeAreaGeometry]);
 
   const applyMarkerNormalizationPreview = useCallback(async (imageData) => {
     if (!imageData) return false;
@@ -2018,9 +2033,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     const usedBlockNames = new Set();
     list.forEach((a) => {
       if (a.type !== "omr") return;
-      const blockName = String(a.blockName || a.key || "").trim();
-      const labels = fieldLabelsForArea(a);
-      const values = bubbleValuesForArea(a);
+	      const blockName = String(a.blockName || a.key || "").trim();
+	      const labels = fieldLabelsForArea(a);
+	      const validationLabels = isCompositeIntAnswerArea(a) ? compositeDigitLabelsForArea(a) : labels;
+	      const values = bubbleValuesForArea(a);
       const [ox, oy] = a.origin || a.box || [];
       const [bw, bh] = a.bubbleDimensions || [];
       if (!blockName) errors.push(`${a.label || a.key}: thiếu blockName`);
@@ -2037,10 +2053,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         const first = outside[0];
         errors.push(`${blockName || a.label || a.key}: autoFit=true nhưng bubble ${first.fieldLabel}:${first.value} vượt box`);
       }
-      labels.forEach(label => {
-        if (usedLabels.has(label)) errors.push(`${blockName || a.label || a.key}: fieldLabel trùng ${label}`);
-        usedLabels.add(label);
-      });
+	      validationLabels.forEach(label => {
+	        if (usedLabels.has(label)) errors.push(`${blockName || a.label || a.key}: fieldLabel trùng ${label}`);
+	        usedLabels.add(label);
+	      });
     });
     return errors;
   };
@@ -3241,6 +3257,118 @@ function DetectionSettingsTab() {
   );
 }
 
+function DashboardPage({ exams, result, onCreateExam, onGrade }) {
+  const rows = result?.rows || [];
+  const scores = rows.map(row => parseFloat(row.TOTAL || 0)).filter(v => !isNaN(v));
+  const average = scores.length ? (scores.reduce((a, b) => a + b, 0) / scores.length).toFixed(2) : "—";
+  const needsReview = analyzeErrors(rows, result?.answerSections || SECTIONS).filter(row => row.severity !== "ok").length;
+  return (
+    <div>
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 14, marginBottom: 18 }}>
+        {[
+          ["Tổng số kỳ thi", exams.length],
+          ["Tổng số phiếu đã chấm", rows.length],
+          ["Phiếu cần kiểm tra lỗi", needsReview],
+          ["Điểm trung bình", average],
+        ].map(([label, value]) => (
+          <div key={label} style={{ background: "#fff", border: "1px solid #e1e5ea", borderRadius: 10, padding: 16 }}>
+            <div style={{ fontSize: 26, fontWeight: 800, color: "#AB2523" }}>{value}</div>
+            <div style={{ fontSize: 13, color: "#666", marginTop: 4 }}>{label}</div>
+          </div>
+        ))}
+      </div>
+      <div style={{ display: "flex", gap: 10, marginBottom: 18, flexWrap: "wrap" }}>
+        <button style={S.btnPrimary} onClick={onCreateExam}>Tạo kỳ thi mới</button>
+        <button style={S.btnSecondary} onClick={onGrade}>Chấm phiếu</button>
+      </div>
+      <div style={{ background: "#fff", border: "1px solid #e1e5ea", borderRadius: 10, padding: 16 }}>
+        <h3 style={{ marginTop: 0 }}>Kỳ thi gần đây</h3>
+        {exams.length ? exams.slice(0, 5).map(exam => (
+          <div key={exam.id} style={{ display: "flex", justifyContent: "space-between", padding: "8px 0", borderTop: "1px solid #f0f0f0" }}>
+            <b>{exam.name}</b>
+            <span style={{ color: "#666" }}>{exam.subject_name || "—"} · {exam.graded_count || 0} phiếu</span>
+          </div>
+        )) : <div style={{ color: "#888" }}>Chưa có kỳ thi. Hãy tạo kỳ thi trước khi chấm phiếu.</div>}
+      </div>
+    </div>
+  );
+}
+
+function ExamsPage({ exams, selectedExamId, onSelectExam, onCreate, onUpdate, onDelete, onOpen }) {
+  const emptyForm = {
+    name: "", subject_name: "", subject_code: "", semester: "", academic_year: "",
+    lecturer_name: "", student_count: "", class_name: "", faculty: "", exam_date: "",
+    exam_time: "", room: "", shift: "", notes: "",
+  };
+  const [form, setForm] = useState(emptyForm);
+  const [editingId, setEditingId] = useState("");
+  const edit = exam => {
+    setEditingId(exam.id);
+    setForm({ ...emptyForm, ...exam, student_count: exam.student_count || "" });
+  };
+  const reset = () => { setEditingId(""); setForm(emptyForm); };
+  const save = async () => {
+    if (editingId) await onUpdate(editingId, form);
+    else await onCreate(form);
+    reset();
+  };
+  const field = (key, label, required = false) => (
+    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#555" }}>
+      {label}{required ? " *" : ""}
+      <input style={S.textIn} value={form[key] || ""} onChange={e => setForm(p => ({ ...p, [key]: e.target.value }))} />
+    </label>
+  );
+  return (
+    <div>
+      <div style={{ background: "#fff", border: "1px solid #e1e5ea", borderRadius: 10, padding: 16, marginBottom: 18 }}>
+        <h3 style={{ marginTop: 0 }}>{editingId ? "Sửa kỳ thi" : "Tạo kỳ thi mới"}</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
+          {field("name", "Tên kỳ thi", true)}
+          {field("subject_name", "Tên môn học")}
+          {field("subject_code", "Mã môn học")}
+          {field("semester", "Học kỳ")}
+          {field("academic_year", "Năm học")}
+          {field("lecturer_name", "Tên giảng viên")}
+          {field("student_count", "Sĩ số lớp")}
+          {field("class_name", "Lớp / mã lớp")}
+          {field("faculty", "Khoa / viện")}
+          {field("exam_date", "Ngày thi")}
+          {field("exam_time", "Thời gian thi")}
+          {field("room", "Phòng thi")}
+          {field("shift", "Ca thi")}
+        </div>
+        <textarea
+          style={{ ...S.textIn, marginTop: 10, minHeight: 70, width: "100%" }}
+          placeholder="Ghi chú"
+          value={form.notes || ""}
+          onChange={e => setForm(p => ({ ...p, notes: e.target.value }))}
+        />
+        <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+          <button style={S.btnPrimary} onClick={save}>{editingId ? "Lưu thay đổi" : "Tạo kỳ thi"}</button>
+          {editingId && <button style={S.btnSecondary} onClick={reset}>Huỷ sửa</button>}
+        </div>
+      </div>
+      <div style={{ background: "#fff", border: "1px solid #e1e5ea", borderRadius: 10, padding: 16 }}>
+        <h3 style={{ marginTop: 0 }}>Danh sách kỳ thi</h3>
+        {exams.length ? exams.map(exam => (
+          <div key={exam.id} style={{ display: "grid", gridTemplateColumns: "1.7fr 1fr 1fr 1fr 1fr auto", gap: 10, alignItems: "center", padding: "10px 0", borderTop: "1px solid #f0f0f0" }}>
+            <div><b>{exam.name}</b><div style={{ fontSize: 12, color: "#777" }}>{exam.created_at || ""}</div></div>
+            <div>{exam.subject_name || "—"}</div>
+            <div>{exam.subject_code || "—"}</div>
+            <div>{exam.semester || "—"}</div>
+            <div>{exam.lecturer_name || "—"} · {exam.graded_count || 0} phiếu</div>
+            <div style={{ display: "flex", gap: 6 }}>
+              <button style={S.btnSmall} onClick={() => { onSelectExam(exam.id); onOpen?.(exam); }}>Xem</button>
+              <button style={S.btnSmall} onClick={() => edit(exam)}>Sửa</button>
+              <button style={S.btnDanger} onClick={() => window.confirm(`Xoá kỳ thi ${exam.name}?`) && onDelete(exam.id)}>Xoá</button>
+            </div>
+          </div>
+        )) : <div style={{ color: "#888" }}>Chưa có kỳ thi.</div>}
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [auth, setAuth] = useState(() => {
     try {
@@ -3255,9 +3383,12 @@ export default function App() {
   const [loading, setLoading] = useState(false);
   const [result, setResult] = useState(null);
   const [error, setError] = useState("");
-  const [tab, setTab] = useState("upload");
+  const [tab, setTab] = useState("dashboard");
   const [detailRow, setDetailRow] = useState(null);
   const [visualImages, setVisualImages] = useState(null);
+  const [exams, setExams] = useState([]);
+  const [selectedExamId, setSelectedExamId] = useState(() => localStorage.getItem("vju_selected_exam_id") || "");
+  const [selectedResultExamId, setSelectedResultExamId] = useState("");
   const [templateMode, setTemplateMode] = useState("vju");
   const [customForms, setCustomForms] = useState([]);
   const [customFormId, setCustomFormId] = useState("default");
@@ -3267,6 +3398,9 @@ export default function App() {
   const [customTemplateLoading, setCustomTemplateLoading] = useState(false);
   const [customTemplateError, setCustomTemplateError] = useState("");
   const [builderSampleFile, setBuilderSampleFile] = useState(null);
+  const [duplicateWarnings, setDuplicateWarnings] = useState([]);
+  const [alreadyGradedPrompt, setAlreadyGradedPrompt] = useState(null);
+  const [restoringJobs, setRestoringJobs] = useState(false);
   const importRef = useRef();
 
   const handleAuth = data => {
@@ -3277,7 +3411,7 @@ export default function App() {
     };
     localStorage.setItem("vju_auth", JSON.stringify(nextAuth));
     setAuth(nextAuth);
-    setTab("exams");
+    setTab("upload");
   };
 
   const logout = async () => {
@@ -3304,9 +3438,71 @@ export default function App() {
       .catch(() => setCustomForms([]));
   }, [customFormId]);
 
+  const loadExams = useCallback(async () => {
+    try {
+      const res = await fetch(`${API}/api/exams`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Không tải được kỳ thi");
+      const nextExams = data.exams || [];
+      setExams(nextExams);
+      setSelectedExamId(prev => {
+        if (prev && nextExams.some(exam => exam.id === prev)) return prev;
+        const saved = localStorage.getItem("vju_selected_exam_id");
+        if (saved && nextExams.some(exam => exam.id === saved)) return saved;
+        return nextExams[0]?.id || "";
+      });
+    } catch {
+      setExams([]);
+    }
+  }, []);
+
   useEffect(() => {
     loadCustomForms();
-  }, [loadCustomForms]);
+    loadExams();
+  }, [loadCustomForms, loadExams]);
+
+  useEffect(() => {
+    if (!auth || result || images.length || restoringJobs) return;
+    let cancelled = false;
+    const restoreLatestJob = async () => {
+      setRestoringJobs(true);
+      try {
+        const listRes = await fetch(`${API}/jobs`);
+        const listData = await listRes.json().catch(() => ({}));
+        if (!listRes.ok) return;
+        const persistedJobs = listData.jobs || [];
+        const lastJobId = localStorage.getItem("vju_last_job_id") || "";
+        const latest = persistedJobs.find(job => (job.job_id || job.id) === lastJobId) || persistedJobs[0];
+        if (!latest?.job_id && !latest?.id) return;
+
+        const jobId = latest.job_id || latest.id;
+        const jobRes = await fetch(`${API}/jobs/${jobId}`);
+        const data = await jobRes.json().catch(() => ({}));
+        if (!jobRes.ok || cancelled || !data.rows?.length) return;
+
+        const restoredTemplateMode = data.templateMode || data.template_mode || "vju";
+        setResult({
+          ...data,
+          templateMode: restoredTemplateMode,
+          customFormId: data.customFormId || data.custom_form_id || "default",
+          templateLabel: data.templateLabel || (restoredTemplateMode === "vju" ? "Mẫu phiếu VJU" : "Mẫu phiếu khác"),
+          answerSections: data.answerSections || SECTIONS,
+          scoring: data.scoring || scoring,
+        });
+        if (data.answers) setAnswers(prev => ({ ...prev, ...data.answers }));
+        if (data.scoring) setScoring(data.scoring);
+        setTemplateMode(restoredTemplateMode);
+        if (data.exam_id) selectExam(data.exam_id);
+        localStorage.setItem("vju_last_job_id", data.job_id);
+      } catch {
+        // Không chặn người dùng nếu không có job cũ hoặc backend chưa sẵn sàng.
+      } finally {
+        if (!cancelled) setRestoringJobs(false);
+      }
+    };
+    restoreLatestJob();
+    return () => { cancelled = true; };
+  }, [auth, result, images.length, restoringJobs, scoring]);
 
   const fetchCustomTemplate = useCallback((formId) => {
     if (!formId || formId === "default") {
@@ -3342,6 +3538,49 @@ export default function App() {
   const selectedTemplateLabel = templateMode === "custom"
     ? `Mẫu phiếu khác: ${selectedCustomForm?.name || customFormId}`
     : "Mẫu phiếu VJU";
+  const selectedExam = exams.find(exam => exam.id === selectedExamId) || null;
+  const selectedResultExam = exams.find(exam => exam.id === selectedResultExamId) || null;
+  const selectExam = (examId) => {
+    setSelectedExamId(examId);
+    if (examId) localStorage.setItem("vju_selected_exam_id", examId);
+    else localStorage.removeItem("vju_selected_exam_id");
+  };
+
+  const createExam = async (payload) => {
+    const res = await fetch(`${API}/api/exams`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setError(data.detail || "Không tạo được kỳ thi"); return null; }
+    await loadExams();
+    selectExam(data.exam.id);
+    return data.exam;
+  };
+
+  const updateExam = async (examId, payload) => {
+    const res = await fetch(`${API}/api/exams/${examId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { setError(data.detail || "Không sửa được kỳ thi"); return null; }
+    await loadExams();
+    return data.exam;
+  };
+
+  const deleteExam = async (examId) => {
+    const res = await fetch(`${API}/api/exams/${examId}`, { method: "DELETE" });
+    if (!res.ok) { setError("Không xoá được kỳ thi"); return; }
+    if (selectedExamId === examId) selectExam("");
+    if (selectedResultExamId === examId) {
+      setSelectedResultExamId("");
+      setResult(null);
+    }
+    await loadExams();
+  };
 
   const { customAnswerSections, customQuestionOptions } = useMemo(() => {
     if (templateMode !== "custom") return { customAnswerSections: {}, customQuestionOptions: {} };
@@ -3400,11 +3639,61 @@ export default function App() {
     if (tab === "upload" || tab === "key") loadCustomForms();
   }, [tab, loadCustomForms]);
 
+  const loadExamResult = useCallback(async (examId) => {
+    if (!examId) return;
+    try {
+      const res = await fetch(`${API}/api/exams/${examId}/sheets`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Không tải được kết quả kỳ thi");
+      const exam = exams.find(item => item.id === examId);
+      const rows = (data.sheets || []).map(sheet => ({
+        ...(sheet.corrected_result && Object.keys(sheet.corrected_result).length ? sheet.corrected_result : sheet.auto_result || {}),
+        __sheet_id: sheet.id,
+        exam_id: sheet.exam_id,
+        exam_name: sheet.exam_name,
+      }));
+      setResult(prev => ({
+        ...(prev || {}),
+        job_id: rows[0]?.job_id || "",
+        count: rows.length,
+        rows,
+        templateMode: prev?.templateMode || "vju",
+        templateLabel: prev?.templateLabel || "Mẫu phiếu VJU",
+        answerSections: prev?.answerSections || answerSections,
+        scoring: prev?.scoring || scoring,
+        examId,
+        examName: exam?.name || rows[0]?.exam_name || "",
+      }));
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    }
+  }, [answerSections, exams, scoring]);
+
+  useEffect(() => {
+    if (tab === "result" && selectedResultExamId) loadExamResult(selectedResultExamId);
+  }, [tab, selectedResultExamId, loadExamResult]);
+
   const onDrop = useCallback(e => {
     e.preventDefault();
     const files = Array.from(e.dataTransfer?.files || e.target.files || []);
-    setImages(p => [...p, ...files.filter(f => f.type.startsWith("image/") || f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))]);
-  }, []);
+    const validFiles = files.filter(f => f.type.startsWith("image/") || f.type === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"));
+    const skipped = [];
+    const seen = new Set(images.map(uploadFileKey));
+    const accepted = [];
+    validFiles.forEach(file => {
+      const key = uploadFileKey(file);
+      if (seen.has(key)) {
+        skipped.push(file.name);
+        return;
+      }
+      seen.add(key);
+      accepted.push(file);
+    });
+    if (accepted.length) setImages(prev => [...prev, ...accepted]);
+    setDuplicateWarnings(skipped);
+    if (e.target) e.target.value = "";
+  }, [images]);
 
   const setAns = (q, v) => {
     const val = String(v || "");
@@ -3434,8 +3723,9 @@ export default function App() {
 
   const filledCount = Object.values(answers).filter(v => v !== "").length;
 
-  const submit = async () => {
-    if (!images.length) { setError("Chưa chọn ảnh!"); return; }
+  const submitFiles = async (filesToSubmit, { forceRegrade = false } = {}) => {
+    if (!filesToSubmit.length) { setError("Không có file mới để chấm."); return; }
+    if (!selectedExamId) { setError("Vui lòng chọn kỳ thi"); return; }
     
     // Check if at least one answer is filled
     const hasAnswer = activeQuestions.some(q => {
@@ -3448,7 +3738,7 @@ export default function App() {
     setError(""); setLoading(true); setResult(null);
     try {
       const fd = new FormData();
-      images.forEach(img => fd.append("images", img));
+      filesToSubmit.forEach(img => fd.append("images", img));
       
       const answersToSend = {};
       activeQuestions.forEach(q => {
@@ -3462,21 +3752,67 @@ export default function App() {
       fd.append("answer_key", JSON.stringify({ scoring, answers: answersToSend, answerSections }));
       fd.append("template_mode", templateMode);
       fd.append("custom_form_id", customFormId);
+      fd.append("exam_id", selectedExamId);
+      fd.append("force_regrade", forceRegrade ? "true" : "false");
       console.log("[submit] templateMode:", templateMode, "customFormId:", customFormId);
       const res = await fetch(`${API}/grade`, { method: "POST", body: fd });
       const data = await res.json();
+      if (res.status === 409 && data.status === "already_graded") {
+        setAlreadyGradedPrompt({
+          files: data.already_graded || [],
+          duplicateInBatch: data.duplicate_in_batch || [],
+          pendingFiles: filesToSubmit,
+        });
+        if (data.duplicate_in_batch?.length) {
+          setDuplicateWarnings(data.duplicate_in_batch.map(item => item.name || "File bị trùng"));
+        }
+        setError("");
+        return;
+      }
       if (!res.ok) throw new Error(data.detail || "Lỗi server");
+      if (data.duplicate_in_batch?.length) {
+        setDuplicateWarnings(data.duplicate_in_batch.map(item => item.name || "File bị trùng"));
+      }
+      setAlreadyGradedPrompt(null);
       setResult({
         ...data,
-        templateMode,
-        customFormId,
+        templateMode: data.templateMode || templateMode,
+        customFormId: data.customFormId || customFormId,
         templateLabel: selectedTemplateLabel,
-        answerSections,
-        scoring,
+        answerSections: data.answerSections || answerSections,
+        scoring: data.scoring || scoring,
+        examId: data.exam_id || selectedExamId,
+        examName: selectedExam?.name || "",
       });
+      setSelectedResultExamId(data.exam_id || selectedExamId);
+      localStorage.setItem("vju_last_job_id", data.job_id);
       setTab("result");
     } catch (e) { setError(e.message); }
     finally { setLoading(false); }
+  };
+
+  const submit = async () => {
+    if (!images.length) { setError("Chưa chọn ảnh!"); return; }
+    submitFiles(images);
+  };
+
+  const regradeAlreadyGradedFiles = () => {
+    const pendingFiles = alreadyGradedPrompt?.pendingFiles || images;
+    setAlreadyGradedPrompt(null);
+    submitFiles(pendingFiles, { forceRegrade: true });
+  };
+
+  const keepOldAlreadyGradedResults = () => {
+    const alreadyNames = new Set((alreadyGradedPrompt?.files || []).map(item => item.name));
+    const pendingFiles = alreadyGradedPrompt?.pendingFiles || images;
+    const newFiles = pendingFiles.filter(file => !alreadyNames.has(file.name));
+    setImages(newFiles);
+    setAlreadyGradedPrompt(null);
+    if (newFiles.length) {
+      submitFiles(newFiles);
+    } else {
+      setError("Đã giữ kết quả cũ. Không có file mới để chấm.");
+    }
   };
 
   const stats = () => {
@@ -3488,7 +3824,7 @@ export default function App() {
         const student = String(row[normKey(q)] || row[q] || "").trim().toUpperCase();
         const correct = String(answers[q] || "").trim().toUpperCase();
         if (!correct) return sum;
-        return sum + (classify(student, correct) === "correct" ? scoreCfg.correct : classify(student, correct) === "wrong" ? scoreCfg.wrong : scoreCfg.unanswered);
+        return sum + scoreForState(classify(student, correct), scoreCfg);
       }, 0));
       return {
         "Tổng": totalScores.length ? (totalScores.reduce((a, b) => a + b, 0) / totalScores.length).toFixed(2) : "—",
@@ -3522,7 +3858,7 @@ export default function App() {
     const student = String(row[normKey(q)] || row[q] || "").trim().toUpperCase();
     const correct = String(answers[q] || "").trim().toUpperCase();
     const state = classify(student, correct);
-    return sum + (state === "correct" ? resultScoring.correct : state === "wrong" ? resultScoring.wrong : resultScoring.unanswered);
+    return sum + scoreForState(state, resultScoring);
   }, 0);
 
   const deleteResultRow = async (rowIndex) => {
@@ -3578,6 +3914,29 @@ export default function App() {
     return data.row;
   };
 
+  const resetResultCorrections = async (rowIndex) => {
+    if (!result) return null;
+    const res = await fetch(`${API}/jobs/${result.job_id}/rows/${rowIndex}/reset`, { method: "POST" });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const message = data.detail || "Không reset được sửa đổi";
+      setError(message);
+      throw new Error(message);
+    }
+
+    setResult(prev => {
+      if (!prev) return prev;
+      const rows = prev.rows.map((row, i) => i === rowIndex ? data.row : row);
+      return { ...prev, rows, count: data.count ?? rows.length };
+    });
+    setDetailRow(prev => {
+      const currentIndex = result.rows.findIndex(row => row.file_id === prev?.file_id);
+      return currentIndex === rowIndex ? data.row : prev;
+    });
+    setError("");
+    return data.row;
+  };
+
   const loadVisualImages = async () => {
     if (!result?.job_id) return;
     try {
@@ -3591,13 +3950,15 @@ export default function App() {
     }
   };
 
+  const resultMatchesSelectedExam = Boolean(selectedResultExamId && result?.examId === selectedResultExamId);
+  const selectedResultRows = resultMatchesSelectedExam ? (result?.rows || []) : [];
+
   if (!auth?.accessToken) {
     return <AuthPage onAuth={handleAuth} />;
   }
 
   return (
-    <div style={S.app}>
-      <Header
+    <DashboardShell
         tab={tab}
         setTab={setTab}
         images={images}
@@ -3606,13 +3967,63 @@ export default function App() {
         ALL_Q={ALL_Q}
         user={auth.user}
         onLogout={logout}
-      />
-      <PageHero tab={tab} />
+        result={result}
+        exams={exams}
+        selectedTemplateLabel={selectedTemplateLabel}
+        templateMode={templateMode}
+      >
       <div style={S.body}>
-        {tab === "exams" && <ExamManagementTab token={auth.accessToken} />}
+        {tab === "dashboard" && (
+          <DashboardPage
+            exams={exams}
+            result={result}
+            onCreateExam={() => setTab("exams")}
+            onGrade={() => setTab("upload")}
+          />
+        )}
+
+        {tab === "exams" && (
+          <ExamsPage
+            exams={exams}
+            selectedExamId={selectedExamId}
+            onSelectExam={selectExam}
+            onCreate={createExam}
+            onUpdate={updateExam}
+            onDelete={deleteExam}
+            onOpen={(exam) => {
+              const examId = exam?.id || "";
+              if (examId) {
+                setSelectedResultExamId(examId);
+                loadExamResult(examId);
+              }
+              setTab("result");
+            }}
+          />
+        )}
 
         {tab === "upload" && (
           <div>
+            <div style={{ marginBottom: 14, padding: 14, background: "#fff", border: "1px solid #d0e4f7", borderRadius: 10 }}>
+              <div style={{ fontWeight: 700, color: "#1f4e79", marginBottom: 10 }}>Kỳ thi cần chấm</div>
+              {exams.length ? (
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+                  <select style={{ ...S.textIn, minWidth: 320 }} value={selectedExamId} onChange={e => selectExam(e.target.value)}>
+                    <option value="">-- Chọn kỳ thi --</option>
+                    {exams.map(exam => <option key={exam.id} value={exam.id}>{exam.name} · {exam.subject_name || "Không rõ môn"}</option>)}
+                  </select>
+                  <button style={S.btnSmall} onClick={() => setTab("exams")}>Tạo / sửa kỳ thi</button>
+                  {selectedExam && <span style={{ fontSize: 13, color: "#555" }}>Đang chọn: <b>{selectedExam.name}</b></span>}
+                </div>
+              ) : (
+                <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", color: "#856404" }}>
+                  <span>Bạn cần tạo kỳ thi trước khi chấm phiếu.</span>
+                  <button style={S.btnPrimary} onClick={() => setTab("exams")}>Tạo kỳ thi</button>
+                </div>
+              )}
+              {!selectedExamId && exams.length > 0 && (
+                <div style={{ color: "#9c0006", marginTop: 8, fontSize: 13 }}>Vui lòng chọn kỳ thi.</div>
+              )}
+            </div>
             <div style={{ marginBottom: 14, padding: 14, background: "#f8faff", border: "1px solid #d0e4f7", borderRadius: 10 }}>
               <div style={{ fontWeight: 700, color: "#1f4e79", marginBottom: 10 }}>Chọn mẫu phiếu trước khi chấm</div>
               <div style={{ display: "flex", gap: 12, flexWrap: "wrap", alignItems: "center" }}>
@@ -3646,11 +4057,27 @@ export default function App() {
               <p style={{ margin: 0, color: "#888", fontSize: 13 }}>hoặc click để chọn file (.jpg, .png, .pdf)</p>
               <input id="fi" type="file" multiple accept="image/*,.pdf,application/pdf" style={{ display: "none" }} onChange={onDrop} />
             </div>
+            {duplicateWarnings.length > 0 && (
+              <div style={{ marginTop: 10, padding: "10px 12px", border: "1px solid #f5c2c7", background: "#f8d7da", color: "#842029", borderRadius: 8, fontSize: 13 }}>
+                <b>File bị trùng, đã bỏ qua:</b> {duplicateWarnings.join(", ")}
+              </div>
+            )}
+            {alreadyGradedPrompt?.files?.length > 0 && (
+              <div style={{ marginTop: 10, padding: "12px 14px", border: "1px solid #f0c36d", background: "#fff3cd", color: "#664d03", borderRadius: 8, fontSize: 13 }}>
+                <div><b>Các file này đã chấm trong kỳ thi này:</b> {alreadyGradedPrompt.files.map(item => item.name).join(", ")}</div>
+                <div style={{ marginTop: 6 }}>Bạn có muốn chấm lại và xoá kết quả cũ không?</div>
+                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                  <button type="button" style={S.btnPrimary} onClick={regradeAlreadyGradedFiles}>Chấm lại</button>
+                  <button type="button" style={S.btnSecondary} onClick={keepOldAlreadyGradedResults}>Giữ kết quả cũ</button>
+                  <button type="button" style={S.btnSmall} onClick={() => setAlreadyGradedPrompt(null)}>Huỷ</button>
+                </div>
+              </div>
+            )}
             {images.length > 0 && (
               <div style={S.fileList}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 8 }}>
                   <b>Đã chọn {images.length} ảnh</b>
-                  <button style={S.btnDanger} onClick={() => setImages([])}>Xóa tất cả</button>
+                  <button style={S.btnDanger} onClick={() => { setImages([]); setDuplicateWarnings([]); setAlreadyGradedPrompt(null); }}>Xóa tất cả</button>
                 </div>
                 {images.map((f, i) => (
                   <div key={i} style={S.fileItem}>
@@ -3713,19 +4140,34 @@ export default function App() {
                   {qs.map((q, i) => (
                     <div key={q} style={S.ansItem}>
                       <label style={S.qLabel}>{q.match(/\d+/) ? `Câu ${parseInt(q.match(/\d+/)[0], 10)}` : `Câu ${i + 1}`}</label>
-                      <select style={{
-                        ...S.sel,
-                        background: answers[q] ? "#e8f4ff" : "#fff",
-                        borderColor: answers[q] ? "#2e75b6" : "#ccc",
-                        fontWeight: answers[q] ? "700" : "400",
-                        color: answers[q] ? "#1f4e79" : "#999",
-                      }} value={answers[q] || ""} onChange={e => setAns(q, e.target.value)}>
-                        <option value="">—</option>
-                        {(() => {
-                          console.log("questionOptions for q:", q, questionOptions[q]);
-                          return (questionOptions[q] || ["A", "B", "C", "D"]).map(o => <option key={o} value={o}>{o}</option>);
-                        })()}
-                      </select>
+                      {(questionOptions[q] || [])[0] === "__TEXT__" ? (
+                        <input
+                          style={{
+                            ...S.sel,
+                            background: answers[q] ? "#e8f4ff" : "#fff",
+                            borderColor: answers[q] ? "#2e75b6" : "#ccc",
+                            fontWeight: answers[q] ? "700" : "400",
+                            color: answers[q] ? "#1f4e79" : "#333",
+                          }}
+                          value={answers[q] || ""}
+                          onChange={e => setAns(q, e.target.value.replace(/\s+/g, "").toUpperCase())}
+                          placeholder="Nhập đáp án"
+                        />
+                      ) : (
+                        <select style={{
+                          ...S.sel,
+                          background: answers[q] ? "#e8f4ff" : "#fff",
+                          borderColor: answers[q] ? "#2e75b6" : "#ccc",
+                          fontWeight: answers[q] ? "700" : "400",
+                          color: answers[q] ? "#1f4e79" : "#999",
+                        }} value={answers[q] || ""} onChange={e => setAns(q, e.target.value)}>
+                          <option value="">—</option>
+                          {(() => {
+                            console.log("questionOptions for q:", q, questionOptions[q]);
+                            return (questionOptions[q] || ["A", "B", "C", "D"]).map(o => <option key={o} value={o}>{o}</option>);
+                          })()}
+                        </select>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -3746,25 +4188,157 @@ export default function App() {
                 ℹ️ Mẫu điền không hợp lệ tự động tính như bỏ trống.
               </div>
             </div>
+            {alreadyGradedPrompt?.files?.length > 0 && (
+              <div style={{ marginTop: 10, padding: "12px 14px", border: "1px solid #f0c36d", background: "#fff3cd", color: "#664d03", borderRadius: 8, fontSize: 13 }}>
+                <div><b>Các file này đã chấm trong kỳ thi này:</b> {alreadyGradedPrompt.files.map(item => item.name).join(", ")}</div>
+                <div style={{ marginTop: 6 }}>Bạn có muốn chấm lại và xoá kết quả cũ không?</div>
+                <div style={{ display: "flex", gap: 8, marginTop: 10, flexWrap: "wrap" }}>
+                  <button type="button" style={S.btnPrimary} onClick={regradeAlreadyGradedFiles}>Chấm lại</button>
+                  <button type="button" style={S.btnSecondary} onClick={keepOldAlreadyGradedResults}>Giữ kết quả cũ</button>
+                  <button type="button" style={S.btnSmall} onClick={() => setAlreadyGradedPrompt(null)}>Huỷ</button>
+                </div>
+              </div>
+            )}
             {error && <div style={S.error}>⚠️ {error}</div>}
             <div style={S.actions}>
-              <button style={S.btnPrimary} onClick={submit} disabled={loading}>
+              <button style={S.btnPrimary} onClick={submit} disabled={loading || !selectedExamId}>
                 {loading ? "⏳ Đang chấm..." : "🚀 Bắt đầu chấm điểm"}
               </button>
             </div>
           </div>
         )}
 
-        {tab === "result" && result && (
+        {tab === "result" && !selectedResultExamId && (
+          <div style={{ maxWidth: 720, margin: "56px auto", background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 10, padding: 28, boxShadow: "0px 2px 8px rgba(0,0,0,0.08)" }}>
+            <h2 style={{ margin: "0 0 8px", color: VJU.deepCrimson, fontSize: 24 }}>Chọn kỳ thi</h2>
+            <p style={{ margin: "0 0 20px", color: "#8a94a6", fontSize: 15 }}>
+              Chọn kỳ thi để xem kết quả, tải Excel/CSV và kiểm tra phiếu cần sửa.
+            </p>
+            {exams.length ? (
+              <>
+                <select
+                  style={{ ...S.textIn, width: "100%", fontSize: 16 }}
+                  value=""
+                  onChange={e => {
+                    const examId = e.target.value;
+                    if (!examId) return;
+                    setSelectedResultExamId(examId);
+                    setResult(null);
+                    setVisualImages(null);
+                    setDetailRow(null);
+                    loadExamResult(examId);
+                  }}
+                >
+                  <option value="">-- Chọn kỳ thi --</option>
+                  {exams.map(exam => (
+                    <option key={exam.id} value={exam.id}>
+                      {exam.name} · {exam.subject_name || "Không rõ môn"} · {exam.graded_count || 0} phiếu
+                    </option>
+                  ))}
+                </select>
+                <div style={{ ...S.actions, marginTop: 18 }}>
+                  <button type="button" style={S.btnSecondary} onClick={() => setTab("exams")}>Tạo kỳ thi mới</button>
+                  <button type="button" style={S.btnPrimary} onClick={() => setTab("upload")}>Upload & Chấm phiếu</button>
+                </div>
+              </>
+            ) : (
+              <div style={{ padding: 18, border: "1px dashed #d0d7de", borderRadius: 10, background: "#f8fafc" }}>
+                <div style={{ color: "#667085", marginBottom: 14 }}>Chưa có kỳ thi nào</div>
+                <button type="button" style={S.btnPrimary} onClick={() => setTab("exams")}>Tạo kỳ thi mới</button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === "result" && selectedResultExamId && resultMatchesSelectedExam && selectedResultRows.length === 0 && (
+          <div style={{ maxWidth: 760, margin: "40px auto", background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 10, padding: 24, boxShadow: "0px 2px 8px rgba(0,0,0,0.08)" }}>
+            <div style={{ marginBottom: 16 }}>
+              <label style={{ display: "block", fontWeight: 700, color: "#555", marginBottom: 8 }}>Chọn kỳ thi</label>
+              <select
+                style={{ ...S.textIn, width: "100%" }}
+                value={selectedResultExamId}
+                onChange={e => {
+                  const examId = e.target.value;
+                  setSelectedResultExamId(examId);
+                  setResult(null);
+                  setVisualImages(null);
+                  setDetailRow(null);
+                  if (examId) loadExamResult(examId);
+                }}
+              >
+                {exams.map(exam => <option key={exam.id} value={exam.id}>{exam.name}</option>)}
+              </select>
+            </div>
+            <h2 style={{ margin: "0 0 8px", color: VJU.deepCrimson, fontSize: 22 }}>Kỳ thi này chưa có phiếu đã chấm</h2>
+            <p style={{ margin: "0 0 18px", color: "#8a94a6" }}>
+              {selectedResultExam?.name ? `Kỳ thi "${selectedResultExam.name}" chưa có kết quả.` : "Kỳ thi đã chọn chưa có kết quả."}
+            </p>
+            <button
+              type="button"
+              style={S.btnPrimary}
+              onClick={() => {
+                selectExam(selectedResultExamId);
+                setTab("upload");
+              }}
+            >
+              Upload & Chấm phiếu
+            </button>
+          </div>
+        )}
+
+        {tab === "result" && selectedResultExamId && !resultMatchesSelectedExam && (
+          <div style={{ textAlign: "center", padding: 60, color: "#8a94a6" }}>
+            Đang tải kết quả kỳ thi...
+          </div>
+        )}
+
+        {tab === "result" && selectedResultExamId && resultMatchesSelectedExam && selectedResultRows.length > 0 && (
           <div>
+            <div style={{ marginBottom: 12, display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap" }}>
+              <span style={{ fontWeight: 700, color: "#555" }}>Chọn kỳ thi:</span>
+              <select style={{ ...S.textIn, minWidth: 280 }} value={selectedResultExamId} onChange={e => {
+                const nextExamId = e.target.value;
+                setSelectedResultExamId(nextExamId);
+                setResult(null);
+                setVisualImages(null);
+                setDetailRow(null);
+                if (nextExamId) loadExamResult(nextExamId);
+              }}>
+                <option value="">-- Chọn kỳ thi --</option>
+                {exams.map(exam => <option key={exam.id} value={exam.id}>{exam.name}</option>)}
+              </select>
+            </div>
             <div style={{ marginBottom: 12, padding: "10px 14px", border: "1px solid #d0e4f7", background: "#f0f7ff", borderRadius: 8, fontSize: 13 }}>
               <b>Đã chấm bằng:</b> <span style={{ color: resultIsCustom ? "#2e7d32" : "#1f4e79", fontWeight: 700 }}>{result.templateLabel || selectedTemplateLabel}</span>
+              {result.examName && <> · <b>Kỳ thi:</b> {result.examName}</>}
             </div>
             {resultTemplateChanged && (
               <div style={{ marginBottom: 12, padding: "10px 14px", background: "#fff3cd", borderRadius: 8, border: "1px solid #ffc107", fontSize: 13, color: "#856404" }}>
                 ⚠️ Template custom đã thay đổi sau lần chấm này. Hãy bấm “Bắt đầu chấm điểm” lại để bubble detect và điểm khớp template mới.
               </div>
             )}
+            {(result.alignment_warning || (Array.isArray(result.warnings) && result.warnings.length > 0)) && (
+              <div style={S.alignmentWarning}>
+                <div style={{ fontWeight: 800, color: "#92400e", marginBottom: 4 }}>Cảnh báo alignment custom</div>
+                <div style={{ fontSize: 13, color: "#7c2d12" }}>
+                  {result.alignment_warning || result.warnings[0]}
+                </div>
+              </div>
+            )}
+            <div style={S.resultSummaryGrid}>
+              {[
+                ["Tổng phiếu", result.count || result.rows.length, "Đã xử lý trong batch này"],
+                ["Số câu", resultQuestions.length || "—", resultIsCustom ? "Theo custom template" : "Theo template VJU"],
+                ["Phiếu cần xem", errorCount, errorCount ? "Nên kiểm tra trước khi export" : "Chưa phát hiện lỗi"],
+                ["Alignment", result.alignment_status || (resultIsCustom ? "unknown" : "vju"), result.alignment_warning ? "Có cảnh báo" : "Không có cảnh báo mới"],
+              ].map(([label, value, sub]) => (
+                <div key={label} style={S.summaryCard}>
+                  <div style={S.statLabel}>{label}</div>
+                  <div style={S.statVal}>{value}</div>
+                  <div style={S.statSub}>{sub}</div>
+                </div>
+              ))}
+            </div>
             <div style={S.statsRow}>
               {Object.entries(stats()).map(([lb, v]) => (
                 <div key={lb} style={S.statCard}>
@@ -3781,11 +4355,11 @@ export default function App() {
               </div>
             )}
             <p style={{ fontSize: 12, color: "#888", margin: "0 0 8px" }}>👆 Click hàng để xem chi tiết (chỉ đọc — sửa ở tab Kiểm tra & Sửa)</p>
-            <div style={{ overflowX: "auto" }}>
+            <div style={S.tableWrap}>
               <table style={S.table}>
                 <thead><tr>
                   {(resultIsCustom ? ["STT", "File", ...Object.keys(resultAnswerSections), "TỔNG", "Thao tác"] : ["STT", "File", "SBD", "Mã đề", "Ca thi", "Mã CTĐT", "Tự chọn", "Toán", "PTBV", "Vật lý", "Hóa", "Sinh", "CNNN", "TỔNG", "Thao tác"]).map(h => (
-                    <th key={h} style={S.th}>{h}</th>
+                    <th key={h} style={{ ...S.th, ...(h === "Thao tác" ? S.stickyActionHead : {}) }}>{h}</th>
                   ))}
                 </tr></thead>
                 <tbody>
@@ -3820,17 +4394,19 @@ export default function App() {
                           </>
                         )}
                         <td style={{ ...S.td, fontWeight: "bold", background: tbg }}>{total}</td>
-                        <td style={{ ...S.td, minWidth: 136 }}>
-                          <button style={S.btnView} onClick={e => { e.stopPropagation(); setDetailRow(row); }}>🔍 Xem</button>
+                        <td style={{ ...S.td, ...S.stickyActionCell }}>
+                          <div style={S.rowActions}>
+                          <button style={S.btnView} onClick={e => { e.stopPropagation(); setDetailRow(row); }}>Xem</button>
                           <a
                             href={`${API}/jobs/${result.job_id}/images/${encodeURIComponent(row.file_id || "")}`}
                             target="_blank"
                             rel="noreferrer"
-                            style={{ ...S.btnSecondary, marginLeft: 6, textDecoration: "none", display: "inline-block" }}
+                            style={{ ...S.btnView, textDecoration: "none", display: "inline-block" }}
                             onClick={e => e.stopPropagation()}>
-                            🖼️ Detect
+                            Detect
                           </a>
-                          <button style={{ ...S.btnDelete, marginLeft: 6 }} onClick={e => { e.stopPropagation(); deleteResultRow(i); }}>🗑 Xóa</button>
+                          <button style={S.btnDelete} onClick={e => { e.stopPropagation(); deleteResultRow(i); }}>Xóa</button>
+                          </div>
                         </td>
                       </tr>
                     );
@@ -3839,10 +4415,10 @@ export default function App() {
               </table>
             </div>
             <div style={S.actions}>
-              <a href={`${API}/download/${result.job_id}`} style={S.btnPrimary}>⬇️ Tải Excel</a>
-              <a href={`${API}/download/${result.job_id}/csv`} style={S.btnSecondary}>⬇️ Tải CSV</a>
-              <button style={S.btnSecondary} onClick={loadVisualImages}>🖼️ Xem ảnh detect</button>
-              <button style={S.btnSecondary} onClick={() => { setResult(null); setImages([]); setTab("upload"); }}>🔄 Chấm lại</button>
+              <a href={`${API}/download/${result.job_id}`} style={{ ...S.btnPrimary, ...S.resultActionBtn }}>Tải Excel</a>
+              <a href={`${API}/download/${result.job_id}/csv`} style={{ ...S.btnSecondary, ...S.resultActionBtn }}>Tải CSV</a>
+              <button style={{ ...S.btnSecondary, ...S.resultActionBtn }} onClick={loadVisualImages}>Xem ảnh detect</button>
+              <button style={{ ...S.btnSecondary, ...S.resultActionBtn }} onClick={() => { setResult(null); setImages([]); setTab("upload"); }}>Chấm lại</button>
             </div>
             {visualImages && (
               <div style={{ marginTop: 14, padding: 12, background: "#fff", border: "1px solid #ddd", borderRadius: 10 }}>
@@ -3864,18 +4440,12 @@ export default function App() {
           </div>
         )}
 
-        {tab === "result" && !result && (
-          <div style={{ textAlign: "center", padding: 60, color: "#aaa" }}>
-            📭 Chưa có kết quả. Hãy upload ảnh và nhập đáp án trước.
-          </div>
-        )}
-
-        {tab === "errors" && <ErrorCheckTab result={result} answers={answers} sections={resultAnswerSections} scoring={resultScoring} onSaveCorrections={saveResultCorrections} />}
+        {tab === "errors" && <ErrorCheckTab result={result} answers={answers} sections={resultAnswerSections} scoring={resultScoring} onSaveCorrections={saveResultCorrections} onResetCorrections={resetResultCorrections} />}
         {tab === "ocr" && <OcrTab
           result={result}
           images={images}
           initialSampleFile={builderSampleFile}
-          activeCustomFormId={customFormId}
+          activeCustomFormId={templateMode === "custom" ? customFormId : ""}
           onFormSaved={(form) => { loadCustomForms(); setTemplateMode("custom"); setCustomFormId(form.form_id); if (form.template) { setCustomTemplate(form.template); setCustomTemplateAreas(form.areas || []); setCustomAnswerFields(form.answerFields || form.answer_fields || []); setCustomTemplateError(""); } fetchCustomTemplate(form.form_id); setResult(null); setDetailRow(null); setTab("upload"); }}
         />}
         {tab === "forms" && <FormsManagementTab
@@ -3908,7 +4478,7 @@ export default function App() {
             setCustomAnswerFields([]);
           }}
         />}
-        {tab === "ai" && <AIGradingPage />}
+        {tab === "bubbleFirst" && <BubbleFirstLab />}
         {tab === "detect" && <DetectionSettingsTab />}
       </div>
 
@@ -3919,17 +4489,67 @@ export default function App() {
           corrections={{}}
           sections={resultAnswerSections}
           scoring={resultScoring}
+          originalImageUrl={originalImageUrlForRow(result?.job_id, detailRow)}
           onCorrect={() => { }}
           onClose={() => setDetailRow(null)}
           allowEdit={false}
         />
       )}
-    </div>
+    </DashboardShell>
   );
 }
 
 const S = {
-  app: { fontFamily: "'Segoe UI',sans-serif", maxWidth: 1200, margin: "0 auto", padding: "0 16px 40px" },
+  dashboardShell: { minHeight: "100vh", display: "flex", flexDirection: "column", background: VJU.light, color: VJU.text, fontFamily: FONT_STACK },
+  stickyChrome: { position: "sticky", top: 0, zIndex: 500, flexShrink: 0, boxShadow: "0 2px 8px rgba(0,0,0,0.08)", transition: "box-shadow 220ms ease, border-color 220ms ease", borderBottom: "1px solid rgba(171,37,35,0.18)" },
+  stickyChromeScrolled: { boxShadow: "0 8px 18px rgba(0,0,0,0.16)", borderBottom: "1px solid rgba(255,255,255,0.18)" },
+  institutionHeader: { height: 72, background: "#B12A29", color: "#fff", display: "flex", alignItems: "center", gap: 18, padding: "0 28px", boxSizing: "border-box", flexShrink: 0, overflow: "hidden", transition: "background-color 220ms ease, color 220ms ease, border-color 220ms ease, box-shadow 220ms ease" },
+  brandBlock: { display: "flex", alignItems: "center", gap: 10, minWidth: 280 },
+  brandLogo: { width: 46, height: 46, borderRadius: "50%", background: "#fff", color: "#fff", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 900, flexShrink: 0, overflow: "hidden", boxShadow: "0px 2px 8px rgba(0,0,0,0.18)", transition: "width .24s ease, height .24s ease" },
+  brandTitle: { fontSize: 16, fontWeight: 800, color: "#fff", lineHeight: 1.12 },
+  brandSub: { fontSize: 10, color: "rgba(255,255,255,0.75)", textTransform: "uppercase", letterSpacing: "0.02em", marginTop: 2 },
+  headerDivider: { width: 1, height: 34, background: "rgba(255,255,255,0.28)" },
+  headerTitle: { fontSize: 16, fontWeight: 700, color: "#fff" },
+  headerUser: { display: "flex", alignItems: "center", gap: 10, whiteSpace: "nowrap" },
+  headerUserName: { fontSize: 14, fontWeight: 600, color: "rgba(255,255,255,0.82)" },
+  headerLogout: { border: "1px solid rgba(255,255,255,0.35)", background: "rgba(255,255,255,0.08)", color: "#fff", borderRadius: 999, padding: "7px 14px", cursor: "pointer", fontSize: 12 },
+  primaryNav: { height: 42, background: "#9F2423", display: "flex", alignItems: "stretch", padding: "0 18px", gap: 0, overflowX: "auto", flexShrink: 0, transition: "background-color 220ms ease, border-color 220ms ease, box-shadow 220ms ease" },
+  primaryNavItem: { border: "none", outline: "none", borderRadius: 0, background: "transparent", color: "rgba(255,255,255,0.82)", padding: "0 14px", minHeight: 42, cursor: "pointer", fontSize: 14, fontWeight: 600, display: "flex", alignItems: "center", gap: 6, whiteSpace: "nowrap", transform: "none", boxSizing: "border-box" },
+  primaryNavItemActive: { background: "rgba(255,255,255,0.12)", color: "#fff", boxShadow: "inset 0 -3px 0 #fff" },
+  topBadge: { background: VJU.warning, color: "#7c2d12", borderRadius: 999, padding: "1px 8px", fontSize: 12, fontWeight: 900 },
+  dashboardWorkspace: { flex: 1, display: "grid", gridTemplateColumns: "300px minmax(0, 1fr)", background: VJU.light },
+  contextRail: { background: "#fff", borderRight: `1px solid ${VJU.border}`, padding: "24px 22px", boxSizing: "border-box", position: "sticky", top: 114, alignSelf: "start", maxHeight: "calc(100vh - 114px)", overflowY: "auto" },
+  contextBlock: { marginBottom: 34 },
+  contextTitle: { color: VJU.medium, fontSize: 13, fontWeight: 900, textTransform: "uppercase", letterSpacing: "0.1em", marginBottom: 14 },
+  contextLine: { color: "#8a94a6", fontSize: 15, fontWeight: 600, marginBottom: 16, lineHeight: 1.25 },
+  contextActionLine: { width: "100%", display: "block", color: "#8a94a6", fontSize: 15, fontWeight: 600, margin: "0 0 10px", lineHeight: 1.25, padding: "6px 8px", border: "1px solid transparent", borderRadius: 8, background: "transparent", textAlign: "left", cursor: "pointer" },
+  workflowItem: { width: "100%", minHeight: 40, border: "none", borderRadius: 999, background: "transparent", color: "#8a94a6", display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 14px", cursor: "pointer", fontSize: 15, fontWeight: 600, textAlign: "left" },
+  workflowItemActive: { background: "#f7eaea", color: VJU.deepCrimson },
+  workflowBadge: { background: VJU.deepCrimson, color: "#fff", borderRadius: 999, padding: "1px 8px", fontSize: 12, fontWeight: 900 },
+  sidebarMeta: { background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 10, padding: 14, boxShadow: "0px 2px 8px rgba(0,0,0,0.05)" },
+  sidebarMetaLabel: { fontSize: 11, color: VJU.medium, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.08em" },
+  sidebarMetaValue: { marginTop: 5, color: VJU.charcoal, fontWeight: 700, fontSize: 14, lineHeight: 1.35 },
+  sidebarMetaHint: { marginTop: 4, color: VJU.medium, fontSize: 12 },
+  navGroup: { display: "grid", gap: 6 },
+  navGroupLabel: { margin: "4px 6px 3px", color: "#9ca3af", fontWeight: 900, fontSize: 10, textTransform: "uppercase", letterSpacing: "0.1em" },
+  sideNavItem: { width: "100%", border: "1px solid transparent", background: "transparent", color: VJU.text, borderRadius: 8, padding: "10px 12px", display: "flex", alignItems: "center", gap: 10, textAlign: "left", cursor: "pointer", transition: "background .18s ease, border-color .18s ease, transform .18s ease, color .18s ease" },
+  sideNavItemActive: { background: VJU.deepCrimson, color: "#fff", borderColor: VJU.deepCrimson, boxShadow: "0px 4px 12px rgba(0,0,0,0.12)", transform: "translateX(2px)" },
+  sideNavText: { flex: 1, minWidth: 0, display: "grid", gap: 1 },
+  sideNavLabel: { fontSize: 13, fontWeight: 800 },
+  sideNavHint: { fontSize: 10, opacity: 0.72, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis" },
+  sideBadge: { background: "#fbbf24", color: "#7c2d12", borderRadius: 999, padding: "2px 8px", fontSize: 11, fontWeight: 900, flexShrink: 0 },
+  dashboardMain: { minWidth: 0, display: "flex", flexDirection: "column" },
+  topbar: { minHeight: 80, background: "#fff", borderBottom: `1px solid ${VJU.border}`, padding: "18px 24px", display: "flex", alignItems: "center", justifyContent: "space-between", gap: 20, boxSizing: "border-box", flexShrink: 0 },
+  topbarKicker: { display: "none" },
+  pageTitle: { margin: 0, color: VJU.charcoal, fontSize: 22, lineHeight: "28px", fontWeight: 800 },
+  pageSub: { marginTop: 4, color: "#8a94a6", fontSize: 15, lineHeight: "22px", fontWeight: 500 },
+  userBox: { display: "flex", alignItems: "center", gap: 10, padding: "8px 12px", border: `1px solid ${VJU.border}`, borderRadius: 999, background: "#fff", minWidth: 190 },
+  userAvatar: { width: 34, height: 34, borderRadius: "50%", background: "#fff", color: VJU.deepCrimson, border: "1px solid rgba(255,255,255,0.75)", display: "flex", alignItems: "center", justifyContent: "center", fontWeight: 800, fontSize: 12, flexShrink: 0, boxShadow: "0 2px 8px rgba(0,0,0,0.18)" },
+  userName: { color: VJU.text, fontSize: 14, fontWeight: 600, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: 120 },
+  logoutBtn: { marginTop: 2, padding: 0, border: "none", background: "transparent", color: VJU.crimson, fontSize: 12, fontWeight: 600, cursor: "pointer" },
+  contentArea: { padding: 24, minWidth: 0 },
+  statusFooter: { height: 34, background: "#fff7f7", borderTop: `1px solid ${VJU.border}`, color: "#8a94a6", display: "flex", alignItems: "center", gap: 18, padding: "0 24px", fontSize: 13, fontWeight: 600, flexShrink: 0 },
+  app: { fontFamily: FONT_STACK, maxWidth: 1200, margin: "0 auto", padding: "0 16px 40px" },
   header: { background: "linear-gradient(135deg,#c62828,#b71c1c)", color: "#fff", padding: "22px 30px", borderRadius: "0 0 16px 16px", marginBottom: 22 },
   title: { margin: 0, fontSize: 21, fontWeight: 700 },
   subtitle: { margin: "4px 0 0", opacity: .85, fontSize: 13 },
@@ -3937,42 +4557,50 @@ const S = {
   tab: { padding: "9px 16px", border: "2px solid #b71c1c", borderRadius: 8, background: "#fff", color: "#b71c1c", cursor: "pointer", fontWeight: 600, fontSize: 13, position: "relative" },
   tabActive: { background: "#b71c1c", color: "#fff" },
   badge: { background: "#b71c1c", color: "#fff", borderRadius: 10, padding: "1px 6px", fontSize: 11, marginLeft: 6 },
-  body: { background: "#fff", borderRadius: 12, padding: 22, boxShadow: "0 2px 12px #0001" },
+  body: { background: "transparent", borderRadius: 0, padding: 0, boxShadow: "none", border: "none", minWidth: 0, maxWidth: "none", margin: 0 },
   dropzone: { border: "2px dashed #b71c1c", borderRadius: 12, padding: "44px 24px", textAlign: "center", cursor: "pointer", background: "#fff0f0", marginBottom: 14 },
   fileList: { background: "#fff7f7", borderRadius: 8, padding: 14, marginBottom: 14 },
   fileItem: { display: "flex", justifyContent: "space-between", alignItems: "center", padding: "5px 0", borderBottom: "1px solid #eee" },
   removeBtn: { background: "none", border: "none", color: "#c62828", cursor: "pointer", fontSize: 16 },
-  section: { marginBottom: 16, padding: 14, background: "#fff5f5", borderRadius: 8, border: "1px solid #f3c2c2" },
-  secTitle: { margin: "0 0 10px", color: "#b71c1c", fontSize: 14 },
+  section: { marginBottom: 20, padding: 20, background: "#fff", borderRadius: 10, border: `1px solid ${VJU.border}`, boxShadow: "0px 2px 8px rgba(0,0,0,0.05)" },
+  secTitle: { margin: "0 0 12px", color: VJU.deepCrimson, fontSize: 21, lineHeight: "21px", fontWeight: 600 },
   ansGrid: { display: "flex", flexWrap: "wrap", gap: 8 },
   ansItem: { display: "flex", flexDirection: "column", alignItems: "center", gap: 3 },
   authLabel: { display: "block", fontSize: 13, color: "#344054", fontWeight: 700, marginBottom: 12 },
   authInput: { width: "100%", marginTop: 5, padding: "10px 12px", borderRadius: 8, border: "1px solid #c8d4e3", fontSize: 14, boxSizing: "border-box" },
-  formLabel: { display: "block", fontSize: 12, color: "#344054", fontWeight: 700 },
+  formLabel: { display: "block", fontSize: 14, color: VJU.text, fontWeight: 400 },
   qLabel: { fontSize: 11, color: "#666", fontWeight: 600 },
   smallLabel: { display: "block", fontSize: 11, color: "#555", fontWeight: 700, margin: "8px 0 3px" },
-  sel: { width: 52, padding: "5px 2px", borderRadius: 6, border: "1px solid #ccc", fontSize: 14, textAlign: "center", cursor: "pointer" },
-  numIn: { width: 70, padding: "5px 8px", borderRadius: 6, border: "1px solid #aaa", fontSize: 14 },
-  textIn: { width: "100%", minWidth: 110, padding: "5px 8px", borderRadius: 6, border: "1px solid #aaa", fontSize: 12, boxSizing: "border-box" },
-  coordIn: { width: 64, padding: "5px 6px", borderRadius: 6, border: "1px solid #aaa", fontSize: 12, boxSizing: "border-box" },
-  scoringBox: { background: "#fff0f0", border: "1px solid #f2b8b8", borderRadius: 8, padding: 14, marginBottom: 16 },
-  actions: { display: "flex", gap: 10, marginTop: 16, flexWrap: "wrap", alignItems: "center" },
-  btnPrimary: { background: "#c62828", color: "#fff", border: "none", padding: "11px 26px", borderRadius: 8, cursor: "pointer", fontSize: 14, fontWeight: 600, textDecoration: "none", display: "inline-block" },
-  btnSecondary: { background: "#fff", color: "#c62828", border: "2px solid #c62828", padding: "9px 22px", borderRadius: 8, cursor: "pointer", fontSize: 14, fontWeight: 600 },
-  btnSmall: { background: "#fff5f5", color: "#b71c1c", border: "1px solid #b71c1c", padding: "6px 12px", borderRadius: 6, cursor: "pointer", fontSize: 12, fontWeight: 600 },
+  sel: { width: 52, minHeight: 44, padding: "8px 6px", borderRadius: 8, border: "1px solid rgba(127,124,124,0.73)", fontSize: 14, textAlign: "center", cursor: "pointer", background: "#fff", color: VJU.text },
+  numIn: { width: 78, minHeight: 44, padding: "8px 10px", borderRadius: 8, border: "1px solid rgba(127,124,124,0.73)", fontSize: 14, color: VJU.text },
+  textIn: { width: "100%", minWidth: 110, minHeight: 44, padding: "10px 10px", borderRadius: 8, border: "1px solid rgba(127,124,124,0.73)", fontSize: 14, boxSizing: "border-box", color: VJU.text, background: "#fff" },
+  coordIn: { width: 72, minHeight: 40, padding: "8px 8px", borderRadius: 8, border: "1px solid rgba(127,124,124,0.73)", fontSize: 14, boxSizing: "border-box" },
+  scoringBox: { background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 10, padding: 20, marginBottom: 20, boxShadow: "0px 2px 8px rgba(0,0,0,0.05)" },
+  actions: { display: "flex", gap: 8, marginTop: 16, flexWrap: "wrap", alignItems: "center" },
+  btnPrimary: { background: VJU.green, color: "#fff", border: `1px solid ${VJU.green}`, padding: "0 22px", borderRadius: 999, cursor: "pointer", fontSize: 14, fontWeight: 700, lineHeight: "20px", minHeight: 44, boxSizing: "border-box", textDecoration: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", boxShadow: "0 2px 8px rgba(0,0,0,0.10)", whiteSpace: "nowrap" },
+  btnSecondary: { background: "transparent", color: VJU.crimson, border: `1px solid ${VJU.crimson}`, padding: "0 22px", borderRadius: 999, cursor: "pointer", fontSize: 14, fontWeight: 700, lineHeight: "20px", minHeight: 44, boxSizing: "border-box", textDecoration: "none", display: "inline-flex", alignItems: "center", justifyContent: "center", whiteSpace: "nowrap" },
+  btnSmall: { background: "#fff", color: VJU.crimson, border: `1px solid ${VJU.crimson}`, padding: "8px 14px", borderRadius: 999, cursor: "pointer", fontSize: 14, fontWeight: 700, minHeight: 36 },
   btnDisabled: { opacity: 0.55, cursor: "not-allowed" },
-  btnDanger: { background: "#fff0f0", color: "#c00", border: "1px solid #faa", padding: "5px 12px", borderRadius: 6, cursor: "pointer", fontSize: 12 },
-  btnView: { background: "#fff5f5", color: "#b71c1c", border: "1px solid #b71c1c", padding: "3px 10px", borderRadius: 5, cursor: "pointer", fontSize: 12 },
-  btnDelete: { background: "#c62828", color: "#fff", border: "1px solid #c62828", padding: "3px 10px", borderRadius: 5, cursor: "pointer", fontSize: 12 },
-  error: { background: "#ffc7ce", border: "1px solid #e00", borderRadius: 8, padding: "10px 14px", marginBottom: 12, color: "#900", fontSize: 13 },
-  statsRow: { display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 14 },
-  statCard: { background: "#fff5f5", border: "1px solid #b71c1c", borderRadius: 8, padding: "10px 14px", textAlign: "center", minWidth: 80, flex: 1 },
-  statLabel: { fontSize: 11, color: "#555", fontWeight: 600 },
-  statVal: { fontSize: 20, fontWeight: 700, color: "#b71c1c" },
-  statSub: { fontSize: 10, color: "#888" },
-  table: { width: "100%", borderCollapse: "collapse", fontSize: 13 },
-  th: { background: "#b71c1c", color: "#fff", padding: "9px 8px", textAlign: "center", whiteSpace: "nowrap" },
-  td: { padding: "7px 8px", textAlign: "center", border: "1px solid #e8e8e8" },
+  btnDanger: { background: "rgba(207,46,46,0.05)", color: VJU.alert, border: `1px solid ${VJU.alert}`, padding: "8px 14px", borderRadius: 999, cursor: "pointer", fontSize: 14, minHeight: 36 },
+  btnView: { background: "#fff", color: VJU.crimson, border: `1px solid ${VJU.crimson}`, padding: "6px 12px", borderRadius: 999, cursor: "pointer", fontSize: 13, minHeight: 34 },
+  btnDelete: { background: VJU.alert, color: "#fff", border: `1px solid ${VJU.alert}`, padding: "6px 12px", borderRadius: 999, cursor: "pointer", fontSize: 13, minHeight: 34 },
+  resultActionBtn: { height: 48, minHeight: 48, minWidth: 126, padding: "0 24px", borderRadius: 999, fontSize: 16, lineHeight: "20px", fontWeight: 700, width: "auto" },
+  error: { background: "rgba(207,46,46,0.06)", border: `1px solid ${VJU.alert}`, borderRadius: 8, padding: "12px 16px", marginBottom: 12, color: "#8F1F1E", fontSize: 14 },
+  alignmentWarning: { marginBottom: 12, padding: "12px 16px", background: "rgba(252,185,0,0.12)", borderRadius: 8, border: `1px solid ${VJU.warning}`, boxShadow: "0px 2px 8px rgba(0,0,0,0.08)" },
+  resultSummaryGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 8, marginBottom: 10 },
+  summaryCard: { background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 8, padding: "10px 12px", boxShadow: "0px 1px 4px rgba(0,0,0,0.08)" },
+  statsRow: { display: "flex", gap: 8, flexWrap: "wrap", marginBottom: 12 },
+  statCard: { background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 8, padding: "9px 12px", textAlign: "center", minWidth: 72, flex: 1, boxShadow: "0px 1px 4px rgba(0,0,0,0.06)" },
+  statLabel: { fontSize: 12, color: VJU.medium, fontWeight: 600 },
+  statVal: { fontSize: 20, fontWeight: 700, color: VJU.deepCrimson, lineHeight: 1.1 },
+  statSub: { fontSize: 11, color: VJU.medium },
+  tableWrap: { overflowX: "auto", overflowY: "auto", maxHeight: "66vh", border: `1px solid ${VJU.border}`, borderRadius: 10, background: "#fff", boxShadow: "0px 2px 8px rgba(0,0,0,0.08)" },
+  table: { width: "100%", minWidth: 980, borderCollapse: "separate", borderSpacing: 0, fontSize: 14 },
+  th: { position: "sticky", top: 0, zIndex: 2, background: VJU.deepCrimson, color: "#fff", padding: "10px 10px", textAlign: "center", whiteSpace: "nowrap", borderBottom: `1px solid ${VJU.deepCrimson}`, fontWeight: 600 },
+  td: { padding: "10px 10px", textAlign: "center", borderBottom: `1px solid ${VJU.border}`, borderRight: "1px solid #F2F2F2", backgroundClip: "padding-box", color: VJU.text },
+  stickyActionHead: { right: 0, zIndex: 4, boxShadow: "-8px 0 14px rgba(0,0,0,0.08)" },
+  stickyActionCell: { position: "sticky", right: 0, minWidth: 154, background: "#fff", zIndex: 1, boxShadow: "-8px 0 14px rgba(15,23,42,0.06)" },
+  rowActions: { display: "flex", gap: 6, justifyContent: "center", alignItems: "center", flexWrap: "wrap" },
   trEven: { background: "#fff" },
   trOdd: { background: "#fff7f7" },
   templateStage: { position: "relative", width: "100%", maxWidth: 760, background: "#f3f4f6", border: "1px solid #ddd", borderRadius: 8, overflow: "visible", userSelect: "none", cursor: "crosshair" },
@@ -3986,12 +4614,18 @@ const S = {
   resizeSE: { right: -6, bottom: -6, cursor: "nwse-resize" },
   sidePanel: { background: "#fff7f7", border: "1px solid #f3c2c2", borderRadius: 8, padding: 14 },
   overlay: { position: "fixed", inset: 0, background: "#0008", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 },
-  modal: { background: "#fff", borderRadius: 14, width: "100%", maxWidth: 1080, maxHeight: "94vh", overflow: "hidden", display: "flex", flexDirection: "column", boxSizing: "border-box", minWidth: 0, boxShadow: "0 8px 40px #0005" },
-  mHead: { background: "linear-gradient(135deg,#c62828,#b71c1c)", color: "#fff", padding: "14px 20px", display: "flex", justifyContent: "space-between", alignItems: "center" },
+  modal: { background: "#fff", borderRadius: 10, width: "100%", maxWidth: 1120, maxHeight: "90vh", overflow: "hidden", display: "flex", flexDirection: "column", boxSizing: "border-box", minWidth: 0, boxShadow: "0px 12px 24px rgba(0,0,0,0.20)" },
+  mHead: { background: VJU.deepCrimson, color: "#fff", padding: "14px 20px", display: "flex", justifyContent: "space-between", alignItems: "center" },
   closeBtn: { background: "none", border: "none", color: "#fff", fontSize: 20, cursor: "pointer" },
-  mBody: { padding: 18, overflow: "auto", flex: 1, minWidth: 0, minHeight: 0 },
+  mBody: { padding: 18, overflow: "auto", flex: "1 1 auto", minWidth: 0, minHeight: 0 },
   summRow: { display: "flex", gap: 10, marginBottom: 16, flexWrap: "wrap" },
   sumCard: { flex: 1, minWidth: 80, padding: "10px 10px", borderRadius: 8, textAlign: "center" },
-  mCols: { display: "flex", gap: 18, flexWrap: "wrap" },
-  mSubTitle: { margin: "0 0 10px", fontSize: 13, color: "#b71c1c", borderBottom: "2px solid #f2b8b8", paddingBottom: 5 },
+  mCols: { display: "grid", gridTemplateColumns: "minmax(360px, 0.9fr) minmax(360px, 1.1fr)", gap: 18, minHeight: 0, alignItems: "start" },
+  modalAnswerPane: { minWidth: 0, maxHeight: "calc(90vh - 230px)", overflowY: "auto", overflowX: "hidden", paddingRight: 4 },
+  modalImagePane: { minWidth: 0, maxHeight: "calc(90vh - 230px)", overflow: "auto", background: "#f8fafc", border: "1px solid #e5e7eb", borderRadius: 10, padding: 12 },
+  imageTabs: { display: "flex", gap: 6, flexWrap: "wrap", margin: "0 0 10px" },
+  imageTab: { border: `1px solid ${VJU.border}`, background: "#fff", color: VJU.text, borderRadius: 999, padding: "7px 12px", minHeight: 34, fontSize: 13, fontWeight: 700, cursor: "pointer" },
+  imageTabActive: { background: VJU.deepCrimson, borderColor: VJU.deepCrimson, color: "#fff", boxShadow: "0 2px 8px rgba(171,37,35,0.18)" },
+  detectImage: { width: "100%", minWidth: 520, borderRadius: 8, border: "1px solid #ddd", boxShadow: "0 2px 8px #0002", display: "block" },
+  mSubTitle: { margin: "0 0 10px", fontSize: 16, lineHeight: "24px", color: VJU.deepCrimson, borderBottom: `2px solid ${VJU.border}`, paddingBottom: 5 },
 };

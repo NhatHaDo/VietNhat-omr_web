@@ -6,6 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import cv2
 import numpy as np
 
 import api
@@ -80,6 +81,53 @@ class BubbleValidatorBaselineTests(unittest.TestCase):
     def test_dark_roi_classifies_valid(self):
         roi = np.zeros((24, 24), dtype=np.uint8)
         self.assertEqual(bubble_validator.classify_bubble_roi(roi), "valid")
+
+    def test_moderately_corner_imbalanced_filled_bubble_is_valid(self):
+        roi = np.full((26, 32), 255, dtype=np.uint8)
+        cv2.circle(roi, (12, 10), 9, 0, -1)
+
+        binary = bubble_validator._get_binary(roi)
+        self.assertAlmostEqual(bubble_validator._fill_ratio(binary), 0.304, places=2)
+        self.assertGreater(bubble_validator._quadrant_ratio(binary), 6.0)
+
+        valid, reason = bubble_validator.is_bubble_valid(roi)
+        self.assertTrue(valid, reason)
+
+    def test_center_dot_remains_invalid(self):
+        roi = np.full((19, 19), 255, dtype=np.uint8)
+        roi[5:14, 5:14] = 0
+
+        valid, reason = bubble_validator.is_bubble_valid(roi)
+
+        self.assertFalse(valid)
+        self.assertEqual(reason, "center_dot")
+
+    def test_half_fill_remains_invalid(self):
+        roi = np.full((19, 19), 255, dtype=np.uint8)
+        roi[:, :9] = 0
+
+        valid, reason = bubble_validator.is_bubble_valid(roi)
+
+        self.assertFalse(valid)
+        self.assertEqual(reason, "half_fill")
+
+    def test_diagonal_stroke_remains_invalid(self):
+        roi = np.full((26, 32), 255, dtype=np.uint8)
+        cv2.line(roi, (2, 23), (29, 2), 0, 3)
+
+        valid, reason = bubble_validator.is_bubble_valid(roi)
+
+        self.assertFalse(valid)
+        self.assertIn(reason, {"stroke_mark", "corner_concentrated(ratio=8.1)"})
+
+    def test_obvious_corner_only_mark_remains_invalid(self):
+        roi = np.full((26, 32), 255, dtype=np.uint8)
+        roi[0:10, 0:10] = 0
+
+        valid, reason = bubble_validator.is_bubble_valid(roi)
+
+        self.assertFalse(valid)
+        self.assertTrue(reason.startswith("corner_concentrated"), reason)
 
 
 class PatchEndpointKnownIssueTests(unittest.TestCase):

@@ -1,1 +1,0 @@
-"""Isolated AI grading module."""

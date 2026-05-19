@@ -1,0 +1,221 @@
+{
+  "pageDimensions": [
+    1000,
+    1414
+  ],
+  "bubbleDimensions": [
+    19,
+    19
+  ],
+  "preProcessors": [],
+  "fieldBlocks": {
+    "CCCD": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": [
+        "cccd01..12"
+      ],
+      "bubblesGap": 18,
+      "labelsGap": 21,
+      "origin": [
+        100,
+        398
+      ],
+      "bubbleDimensions": [
+        17,
+        18
+      ]
+    },
+    "SoBaoDanh": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": [
+        "sbd1..4"
+      ],
+      "bubblesGap": 19,
+      "labelsGap": 21,
+      "origin": [
+        367,
+        395
+      ],
+      "bubbleDimensions": [
+        17,
+        15
+      ]
+    },
+    "MaDe": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": [
+        "made1..3"
+      ],
+      "bubblesGap": 19,
+      "labelsGap": 21,
+      "origin": [
+        470,
+        395
+      ],
+      "bubbleDimensions": [
+        17,
+        15
+      ]
+    },
+    "CaThi": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": [
+        "cathi1..2"
+      ],
+      "bubblesGap": 19,
+      "labelsGap": 21,
+      "origin": [
+        553,
+        395
+      ],
+      "bubbleDimensions": [
+        17,
+        15
+      ]
+    },
+    "MaCTDT": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": [
+        "mactdt1..2"
+      ],
+      "bubblesGap": 19,
+      "labelsGap": 21,
+      "origin": [
+        657,
+        395
+      ],
+      "bubbleDimensions": [
+        17,
+        15
+      ]
+    },
+    "Tu_Chon": {
+      "fieldType": "QTYPE_INT",
+      "fieldLabels": [
+        "tc01..02"
+      ],
+      "bubblesGap": 19,
+      "labelsGap": 21,
+      "origin": [
+        760,
+        395
+      ],
+      "bubbleDimensions": [
+        17,
+        15
+      ]
+    },
+    "BatBuoc_Toan": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "toan01..15"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        123,
+        827
+      ]
+    },
+    "BatBuoc_PTBV": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "ptbv01..05"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        330,
+        827
+      ]
+    },
+    "TuChon_VatLy": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "vl01..10"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        327,
+        998
+      ]
+    },
+    "TuChon_HoaHoc": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "hh01..10"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        532,
+        827
+      ]
+    },
+    "TuChon_SinhHoc_1_5": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "sh01..05"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        533,
+        1143
+      ]
+    },
+    "TuChon_SinhHoc_6_10": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "sh06..10"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        738,
+        827
+      ]
+    },
+    "TuChon_CNNN": {
+      "fieldType": "QTYPE_MCQ4",
+      "fieldLabels": [
+        "cnnn01..10"
+      ],
+      "bubbleDimensions": [
+        32,
+        26
+      ],
+      "bubblesGap": 40,
+      "labelsGap": 29,
+      "origin": [
+        738,
+        1000
+      ]
+    }
+  }
+}

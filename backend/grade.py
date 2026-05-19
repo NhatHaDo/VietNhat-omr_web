@@ -83,6 +83,9 @@ def grade_row(row: dict, answers: dict, scoring: dict, sections: dict) -> dict:
             if not student:
                 # bỏ trống HOẶC invalid (đã được clean_answer → "" ở trên)
                 sec_score += scoring.get("unanswered", 0.0)
+            elif len(student) > 1:
+                # Multiple marked MCQ options are invalid and always score 0.
+                sec_score += 0.0
             elif student == correct:
                 sec_score += scoring.get("correct", 1.0)
             else:
