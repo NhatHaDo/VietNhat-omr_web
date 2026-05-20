@@ -21,6 +21,47 @@ const VJU = {
   blue: "#066AAB",
 };
 
+const SEMESTER_OPTIONS = [
+  { value: "I", label: "Kỳ I" },
+  { value: "II", label: "Kỳ II" },
+  { value: "III", label: "Kỳ III" },
+  { value: "HE", label: "Kỳ hè" },
+];
+const LECTURER_TITLE_OPTIONS = ["TS.", "ThS.", "TS./ThS."];
+const FACULTY_OPTIONS = [
+  { value: "FATE", label: "Khoa Khoa học và Công nghệ tiên tiến (FATE)" },
+  { value: "SHSS", label: "Khoa Khoa học Xã hội liên ngành (SHSS)" },
+];
+const TRAINING_PROGRAMS = {
+  FATE: [
+    "Khoa học và Kỹ thuật máy tính",
+    "Cơ điện tử thông minh và sản xuất theo phương thức Nhật Bản",
+    "Công nghệ thực phẩm và Sức khỏe",
+    "Nông nghiệp thông minh và Bền vững",
+    "Kỹ thuật Xây dựng",
+    "Đổi mới và Phát triển toàn cầu",
+    "Công nghệ kỹ thuật Chip bán dẫn",
+    "Điều khiển thông minh và Tự động hóa",
+  ],
+  SHSS: [
+    "Nhật Bản học",
+    "Khu vực học",
+    "Quản trị kinh doanh",
+    "Chính sách công",
+    "Lãnh đạo toàn cầu",
+    "Biến đổi khí hậu và phát triển",
+  ],
+};
+const labelFromOptions = (options, value) => options.find(item => item.value === value)?.label || value || "—";
+const semesterLabel = value => labelFromOptions(SEMESTER_OPTIONS, value);
+const facultyLabel = value => labelFromOptions(FACULTY_OPTIONS, value);
+const lecturerDisplay = exam => [exam?.lecturer_title, exam?.lecturer_name].filter(Boolean).join(" ") || "—";
+const currentAcademicYear = () => {
+  const now = new Date();
+  const year = now.getMonth() >= 8 ? now.getFullYear() : now.getFullYear() - 1;
+  return `${year}/${year + 1}`;
+};
+
 const SECTIONS = {
   "Toán (Bắt buộc)": Array.from({ length: 15 }, (_, i) => `toan${String(i + 1).padStart(2, "0")}`),
   "PTBV (Bắt buộc)": Array.from({ length: 5 }, (_, i) => `ptbv${String(i + 1).padStart(2, "0")}`),
@@ -34,8 +75,76 @@ const ALL_Q = Object.values(SECTIONS).flat();
 const normKey = k => String(k || "").trim().toLowerCase().replace(/(\d+)$/, (_, n) => String(parseInt(n)));
 const makeEmpty = (questions = ALL_Q) => Object.fromEntries(questions.map(q => [q, ""]));
 const uploadFileKey = file => `${file.name}:${file.size}:${file.lastModified}`;
-const originalImageUrlForRow = (jobId, row) =>
-  jobId && row?.file_id ? `${API}/jobs/${jobId}/original-images/${encodeURIComponent(row.file_id)}` : "";
+const toApiImageUrl = url => {
+  if (!url) return "";
+  if (/^https?:\/\//i.test(url) || String(url).startsWith("data:")) return url;
+  return `${API}${String(url).startsWith("/") ? "" : "/"}${url}`;
+};
+const rowImageUrl = (row, kind) => {
+  const url = kind === "checked"
+    ? (row?.checked_image_url || row?.checked_url || row?.preview_url)
+    : (row?.original_image_url || row?.original_url || row?.original_image);
+  if (url) return toApiImageUrl(url);
+  const jobId = row?.job_id;
+  const fileId = row?.file_id;
+  if (!jobId || !fileId) return "";
+  const route = kind === "checked" ? "images" : "original-images";
+  return `${API}/jobs/${jobId}/${route}/${encodeURIComponent(fileId)}`;
+};
+
+const valueFromKeys = (row, keys = []) => (keys || [])
+  .map(key => String(row?.[normKey(key)] ?? row?.[key] ?? "").trim())
+  .join("");
+
+const infoItemsForRow = row => {
+  const dynamicItems = Array.isArray(row?.infoFields)
+    ? row.infoFields.map(field => ({
+      label: field.label || field.blockName || "Thông tin",
+      value: valueFromKeys(row, field.keys || []),
+    })).filter(item => item.label)
+    : [];
+  if (dynamicItems.length) return dynamicItems;
+  return [
+    { label: "SBD", value: valueFromKeys(row, ["sbd1", "sbd2", "sbd3", "sbd4", "sbd5", "sbd6"]) },
+    { label: "Mã đề", value: valueFromKeys(row, ["made1", "made2", "made3"]) },
+    { label: "Ca thi", value: valueFromKeys(row, ["cathi1", "cathi2"]) },
+    { label: "CCCD", value: valueFromKeys(row, Array.from({ length: 12 }, (_, i) => `cccd${i + 1}`)) },
+    { label: "Mã CTĐT", value: valueFromKeys(row, ["mactdt1", "mactdt2"]) },
+    { label: "Tự chọn", value: valueFromKeys(row, ["tc1", "tc2"]) },
+  ];
+};
+
+const RESULT_METADATA_KEYS = new Set([
+  "file_id",
+  "row_index",
+  "exam_id",
+  "exam_name",
+  "job_id",
+  "__sheet_id",
+  "template_type",
+  "templateMode",
+  "customFormId",
+  "answerSections",
+  "answers",
+  "scoring",
+  "infoFields",
+  "original_image_url",
+  "checked_image_url",
+  "original_image_path",
+  "checked_image_path",
+  "original_url",
+  "checked_url",
+  "preview_url",
+]);
+
+const hasUsableResultData = result => {
+  if (!result || typeof result !== "object") return false;
+  return Object.entries(result).some(([key, value]) => {
+    if (RESULT_METADATA_KEYS.has(key) || String(key).startsWith("__")) return false;
+    if (value === undefined || value === null) return false;
+    return String(value).trim() !== "";
+  });
+};
 
 const expandFieldLabel = label => {
   const match = String(label || "").trim().match(/^(.*?)(\d+)\.\.(\d+)$/);
@@ -557,6 +666,12 @@ function DashboardShell({
 }) {
   const [isScrolled, setIsScrolled] = useState(false);
   useEffect(() => {
+    const before = window.scrollY || 0;
+    window.scrollTo({ top: 0, behavior: "auto" });
+    console.log("[tab-change-scroll-reset]", { tab, before, after: window.scrollY || 0 });
+  }, [tab]);
+
+  useEffect(() => {
     let frame = 0;
     const updateScrolled = () => {
       frame = 0;
@@ -730,7 +845,9 @@ function DetailModal({
 }) {
   const [activeImageTab, setActiveImageTab] = useState("checked");
   const [originalImageMissing, setOriginalImageMissing] = useState(false);
-  const checkedImageUrl = row.checked_image ? `data:image/jpeg;base64,${row.checked_image}` : "";
+  const [checkedImageMissing, setCheckedImageMissing] = useState(false);
+  const checkedImageUrl = row.checked_image ? `data:image/jpeg;base64,${row.checked_image}` : rowImageUrl(row, "checked");
+  const resolvedOriginalImageUrl = toApiImageUrl(originalImageUrl) || rowImageUrl(row, "original");
   const requestClose = () => {
     if (hasUnsavedChanges && !window.confirm("Bạn có thay đổi chưa lưu. Đóng mà không lưu?")) return;
     onClose();
@@ -739,7 +856,14 @@ function DetailModal({
   useEffect(() => {
     setActiveImageTab("checked");
     setOriginalImageMissing(false);
-  }, [row?.file_id, originalImageUrl]);
+    setCheckedImageMissing(false);
+    console.log("[DetailModal image]", {
+      job_id: row?.job_id,
+      file_id: row?.file_id,
+      original_image_url: resolvedOriginalImageUrl,
+      checked_image_url: checkedImageUrl,
+    });
+  }, [row?.file_id, row?.job_id, originalImageUrl, resolvedOriginalImageUrl, checkedImageUrl]);
 
   const allQs = Object.entries(sections).flatMap(([sec, qs]) =>
     qs.map((q, i) => {
@@ -768,12 +892,7 @@ function DetailModal({
   const detailTotal = scoring
     ? allQs.reduce((sum, q) => sum + scoreForState(q.status, scoring), 0)
     : parseFloat(row.TOTAL || 0);
-  const sbd = [1, 2, 3, 4].map(j => row[`sbd${j}`] || "").join("");
-  const made = [1, 2, 3].map(j => row[`made${j}`] || "").join("");
-  const cathi = [1, 2].map(j => row[`cathi${j}`] || "").join("");
-  const cccd = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12].map(j => row[`cccd${j}`] || "").join("");
-  const mactdt = [1, 2].map(j => row[`mactdt${j}`] || "").join("");
-  const tuchon = [1, 2].map(j => row[`tc${j}`] || "").join("");
+  const infoItems = infoItemsForRow(row);
   const ocrItems = [
     ["Ngày thi", row.ocr_ngay_thi],
     ["Họ tên", row.ocr_ho_ten],
@@ -787,9 +906,12 @@ function DetailModal({
           <div>
             <div style={{ fontWeight: 700, fontSize: 15 }}>📋 {row.file_id}</div>
             <div style={{ fontSize: 12, opacity: .85, marginTop: 2, lineHeight: 1.5 }}>
-              SBD: <b>{sbd}</b> &nbsp;|&nbsp; Mã đề: <b>{made}</b> &nbsp;|&nbsp; Ca thi: <b>{cathi || "—"}</b>
-              <br />
-              CCCD: <b>{cccd || "—"}</b> &nbsp;|&nbsp; Mã CTĐT: <b>{mactdt || "—"}</b> &nbsp;|&nbsp; Tự chọn: <b>{tuchon || "—"}</b>
+              {infoItems.map((item, idx) => (
+                <span key={`${item.label}-${idx}`}>
+                  {idx > 0 && " | "}
+                  {item.label}: <b>{item.value || "—"}</b>
+                </span>
+              ))}
               {ocrItems.length > 0 && (
                 <>
                   <br />
@@ -956,17 +1078,18 @@ function DetailModal({
                   Phiếu gốc
                 </button>
               </div>
-              {activeImageTab === "checked" && checkedImageUrl
+              {activeImageTab === "checked" && checkedImageUrl && !checkedImageMissing
                 ? <img src={checkedImageUrl}
                   alt="Phiếu đã chấm"
-                  style={S.detectImage} />
+                  style={S.detectImage}
+                  onError={() => setCheckedImageMissing(true)} />
                 : activeImageTab === "checked" ? <div style={{ textAlign: "center", padding: 40, color: "#aaa", background: "#f9f9f9", borderRadius: 8 }}>
                   <div style={{ fontSize: 32 }}>🖼️</div>
                   <p style={{ margin: "8px 0 0" }}>Không tìm thấy ảnh đã xử lý</p>
                 </div>
-                  : originalImageUrl && !originalImageMissing
+                  : resolvedOriginalImageUrl && !originalImageMissing
                     ? <img
-                      src={originalImageUrl}
+                      src={resolvedOriginalImageUrl}
                       alt="Phiếu gốc"
                       style={S.detectImage}
                       onError={() => setOriginalImageMissing(true)}
@@ -1211,7 +1334,7 @@ function ErrorCheckTab({ result, answers, onSaveCorrections, onResetCorrections,
           corrections={corrections[detailRow.file_id] || {}}
           sections={sections}
           scoring={scoring}
-          originalImageUrl={originalImageUrlForRow(result?.job_id, detailRow)}
+          originalImageUrl={rowImageUrl(detailRow, "original")}
           onCorrect={(nk, val) => handleCorrect(detailRow.file_id, nk, val)}
           onSave={() => handleSave(detailRow)}
           onReset={() => handleReset(detailRow)}
@@ -1520,7 +1643,7 @@ function CalibrationWizard({ sampleUrl, areas, formId, pageW = 1000, pageH = 141
   );
 }
 
-function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFormId = "" }) {
+function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFormId = "", customForms = [], onRefreshTemplates }) {
   const [areas, setAreas] = useState([]);
   const [status, setStatus] = useState("");
   const [ocrStatus, setOcrStatus] = useState(null);
@@ -1541,14 +1664,30 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   const [testResult, setTestResult] = useState(null);
   const [formName, setFormName] = useState("Mẫu phiếu mới");
   const [activeBuilderFormId, setActiveBuilderFormId] = useState(activeCustomFormId || "");
+  const [selectedTemplateId, setSelectedTemplateId] = useState(activeCustomFormId || "");
+  const [selectedTemplateName, setSelectedTemplateName] = useState("");
+  const [workspaceReady, setWorkspaceReady] = useState(false);
+  const [areaSource, setAreaSource] = useState(null);
   const [pageSize, setPageSize] = useState({ w: 1000, h: 1414 });
   const stageRef = useRef(null);
   const sampleInputRef = useRef(null);
+  const pendingDefineNewRef = useRef(false);
   const pageW = pageSize.w;
   const pageH = pageSize.h;
   const formId = formName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "default";
   const builderPreviewUrl = calibratedSampleUrl || sampleUrl;
   const canUseAreas = !areasStaleAfterCalibration;
+  const isSupportedTemplateFile = (file) => {
+    const name = String(file?.name || "").toLowerCase();
+    const type = String(file?.type || "").toLowerCase();
+    return type === "application/pdf"
+      || name.endsWith(".pdf")
+      || type === "image/jpeg"
+      || type === "image/png"
+      || name.endsWith(".jpg")
+      || name.endsWith(".jpeg")
+      || name.endsWith(".png");
+  };
   const areaStableKey = area => String(area?.id || area?.key || "");
   const selectedIdx = areas.findIndex(area => areaStableKey(area) === selectedAreaKey);
   const selectedArea = selectedIdx >= 0 ? areas[selectedIdx] : null;
@@ -1591,7 +1730,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   }, []);
   const selectedPreview = selectedArea?.type === "omr" ? buildLocalPreviewGrid(selectedArea) : null;
   useEffect(() => {
-    if (activeCustomFormId) setActiveBuilderFormId(activeCustomFormId);
+    if (activeCustomFormId) {
+      setActiveBuilderFormId(activeCustomFormId);
+      setSelectedTemplateId(activeCustomFormId);
+    }
   }, [activeCustomFormId]);
   const normalizeAreaGeometry = useCallback((list) => (list || []).map(area => {
     if (area?.type !== "omr") return area;
@@ -1630,30 +1772,11 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   };
 
   useEffect(() => {
-    if (activeCustomFormId && activeCustomFormId !== "default") {
-      fetch(`${API}/custom-forms/${activeCustomFormId}`)
-        .then(res => res.json())
-        .then(data => {
-          const loadedAreas = normalizeAreaGeometry(data.areas || []);
-          setAreas(loadedAreas);
-          setSelectedAreaKey(loadedAreas[0] ? areaStableKey(loadedAreas[0]) : "");
-          setFormName(data.name || activeCustomFormId);
-          setActiveBuilderFormId(activeCustomFormId);
-          setAreasStaleAfterCalibration(false);
-          setStatus(`Đã load vùng của custom form: ${data.name || activeCustomFormId}`);
-        })
-        .catch(() => setStatus(`Không tải được vùng của custom form ${activeCustomFormId}.`));
-    } else {
-      fetch(`${API}/ocr-areas`)
-        .then(res => res.json())
-        .then(data => setAreas(normalizeAreaGeometry(data.areas || [])))
-        .catch(() => setStatus("Không tải được cấu hình vùng."));
-    }
     fetch(`${API}/ocr-status`)
       .then(res => res.json())
       .then(data => setOcrStatus(data))
       .catch(() => setOcrStatus({ paddleocr: false, message: "Không kiểm tra được OCR backend" }));
-  }, [activeCustomFormId, normalizeAreaGeometry]);
+  }, []);
 
   const applyMarkerNormalizationPreview = useCallback(async (imageData) => {
     if (!imageData) return false;
@@ -1734,9 +1857,20 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   }, [applyMarkerNormalizationPreview, sampleUrl]);
 
   useEffect(() => {
-    if (sampleUrl || !images?.length) return;
+    if (!workspaceReady || sampleUrl || !images?.length) return;
+    if (!["image", "current_sheet"].includes(areaSource)) return;
     setPreviewFromFile(initialSampleFile || images[0]);
-  }, [images, initialSampleFile, sampleUrl, setPreviewFromFile]);
+  }, [areaSource, images, initialSampleFile, sampleUrl, setPreviewFromFile, workspaceReady]);
+
+  useEffect(() => {
+    console.log("[ocr-tab-state]", {
+      workspaceReady,
+      hasSelectedImage: Boolean(sampleUrl || initialSampleFile || sampleFile),
+      hasSelectedTemplate: Boolean(activeCustomFormId),
+      areasCount: areas.length,
+      areaSource,
+    });
+  }, [workspaceReady, sampleUrl, initialSampleFile, sampleFile, activeCustomFormId, areas.length, areaSource]);
 
   const areaColor = type => ({
     ocr: "#9c27b0",
@@ -1882,11 +2016,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   };
 
   const autoSaveAndExtract = async nextAreas => {
-    setStatus("Đang tự lưu vùng và đọc OCR/QR...");
+    setStatus("Đã cập nhật vùng. Đang đọc thử OCR/QR nếu có ảnh...");
     try {
-      const savedAreas = await saveAreasToBackend(nextAreas);
-      const data = await extractOcrForAreas(savedAreas);
-      setStatus(data ? `Đã tự lưu vùng và đọc OCR/QR cho ${data.count || 0} ảnh.` : "Đã tự lưu vùng. Chưa có ảnh upload để đọc OCR/QR.");
+      const data = await extractOcrForAreas(nextAreas);
+      setStatus(data ? `Đã cập nhật vùng và đọc OCR/QR cho ${data.count || 0} ảnh.` : "Đã cập nhật vùng. Chưa có ảnh upload để đọc OCR/QR.");
     } catch (e) {
       setStatus(e.message);
     }
@@ -1951,21 +2084,9 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     if (areasStaleAfterCalibration) setAreasStaleAfterCalibration(false);
   };
 
-  const saveAreasToBackend = async nextAreas => {
-    const preparedAreas = (nextAreas || []).map(area => (
-      area.type === "omr" && area.autoFit !== false ? syncPhysicalGrid(area, { fieldLabelsManual: false }) : area
-    ));
-    const res = await fetch(`${API}/ocr-areas`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ areas: preparedAreas }),
-    });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Không lưu được vùng");
-    const normalizedAreas = normalizeAreaGeometry(data.areas || []);
-    setAreas(normalizedAreas);
-    return normalizedAreas;
-  };
+  const preparedTemplateAreas = (nextAreas = areas) => normalizeAreaGeometry((nextAreas || []).map(area => (
+    area.type === "omr" && area.autoFit !== false ? syncPhysicalGrid(area, { fieldLabelsManual: false }) : area
+  )));
 
   const extractOcrForAreas = async nextAreas => {
     if (!builderPreviewUrl && !images?.length) return null;
@@ -1991,6 +2112,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
   };
 
   const addArea = () => {
+    if (!workspaceReady) {
+      setWorkspaceReady(true);
+      setAreaSource("image");
+    }
     const newArea = defaultAreaForTool(tool, areas.length + 1);
     setAreas(prev => ([
       ...prev,
@@ -2073,7 +2198,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     }
     setStatus("Đang lưu OMR template...");
     try {
-      const savedAreas = await saveAreasToBackend(areas);
+      const savedAreas = preparedTemplateAreas(areas);
       const formId = formName.toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "") || "default";
       const res = await fetch(`${API}/template-from-areas`, {
         method: "PUT",
@@ -2100,7 +2225,11 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         throw new Error(typeof detail === "string" ? detail : "Không tạo được template OMR");
       }
       setActiveBuilderFormId(data.form_id || formId);
+      setSelectedTemplateId(data.form_id || formId);
+      setSelectedTemplateName(data.form_name || formName);
+      setAreas(normalizeAreaGeometry(data.areas || savedAreas));
       setStatus(`Đã lưu form "${data.form_name}" với ${Object.keys(data.template?.fieldBlocks || {}).length} vùng. Quay lại Upload để chọn mẫu này.`);
+      onRefreshTemplates?.();
       onFormSaved?.(data);
     } catch (e) {
       setStatus(e.message);
@@ -2120,6 +2249,9 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
       setSelectedAreaKey(loadedAreas[0] ? areaStableKey(loadedAreas[0]) : "");
       setFormName(data.name || meta.name || id);
       setActiveBuilderFormId(data.id || id);
+      setSelectedTemplateId(data.id || id);
+      setSelectedTemplateName(data.name || meta.name || id);
+      setAreaSource("template");
       setAreasStaleAfterCalibration(false);
       setUseCropOnMarkers(Boolean(meta.useCropOnMarkers || meta.use_crop_on_markers || meta.use_markers));
       if (meta.target_width && meta.target_height) {
@@ -2128,7 +2260,13 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         setPageSize({ w: Number(data.template.pageDimensions[0]), h: Number(data.template.pageDimensions[1]) });
       }
       if (data.calibration?.anchor_points) setNormalizationMode("manual");
-      setStatus(`Đã load mẫu "${data.name || meta.name || id}" với ${loadedAreas.length} vùng.`);
+      if (builderPreviewUrl) {
+        setWorkspaceReady(true);
+        setStatus(`Đã load mẫu "${data.name || meta.name || id}" với ${loadedAreas.length} vùng.`);
+      } else {
+        setWorkspaceReady(false);
+        setStatus(`Đã chọn mẫu "${data.name || meta.name || id}". Hãy chọn ảnh/PDF để xem template trên phiếu.`);
+      }
       return data;
     } catch (e) {
       setStatus(e.message);
@@ -2142,17 +2280,6 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     // Load is intentionally keyed by the parent-selected form id only.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeCustomFormId]);
-
-  const saveAreas = async () => {
-    setStatus("Đang lưu vùng và đọc OCR/QR...");
-    try {
-      const savedAreas = await saveAreasToBackend(areas);
-      const data = await extractOcrForAreas(savedAreas);
-      setStatus(data ? `Đã lưu vùng và đọc OCR/QR cho ${data.count || 0} ảnh.` : "Đã lưu vùng. Chưa có ảnh upload để đọc OCR/QR.");
-    } catch (e) {
-      setStatus(e.message);
-    }
-  };
 
   const extractOcrNow = async () => {
     if (!builderPreviewUrl && !images?.length) {
@@ -2168,10 +2295,39 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     }
   };
 
-  const onSamplePick = e => {
+  const activateNewTemplateDraft = (message = "Đang define phiếu mới. Kéo trên ảnh để thêm vùng.") => {
+    setAreas([]);
+    setSelectedAreaKey("");
+    setSelectedTemplateId("");
+    setSelectedTemplateName("");
+    setActiveBuilderFormId("");
+    setFormName("Mẫu phiếu mới");
+    setAreaSource("new_template");
+    setWorkspaceReady(true);
+    setStatus(message);
+  };
+
+  const onSamplePick = async e => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setPreviewFromFile(file);
+    if (!isSupportedTemplateFile(file)) {
+      pendingDefineNewRef.current = false;
+      setStatus("File này chưa hỗ trợ preview. Hãy chọn ảnh JPG/PNG hoặc PDF; HEIC cần đổi sang JPG/PNG trước.");
+      e.target.value = "";
+      return;
+    }
+    const shouldDefineNew = pendingDefineNewRef.current;
+    pendingDefineNewRef.current = false;
+    if (shouldDefineNew) {
+      setWorkspaceReady(true);
+      setAreaSource("new_template");
+      await setPreviewFromFile(file);
+      activateNewTemplateDraft("Đang define phiếu mới từ ảnh/PDF đã chọn. Kéo trên ảnh để thêm vùng.");
+    } else {
+      setWorkspaceReady(true);
+      setAreaSource(selectedTemplateId ? "template" : "image");
+      await setPreviewFromFile(file);
+    }
     e.target.value = "";
   };
 
@@ -2254,6 +2410,83 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
     if (key === "__sbd") return [1, 2, 3, 4].map(i => row[`sbd${i}`] || "").join("");
     return row[key] || "";
   };
+  const openWorkspaceWithCurrentSheet = () => {
+    const file = initialSampleFile || images?.[0];
+    setWorkspaceReady(true);
+    setAreaSource("current_sheet");
+    if (file) {
+      setPreviewFromFile(file);
+    } else {
+      setStatus("Chưa có ảnh hiện tại. Hãy chọn ảnh/PDF mẫu.");
+    }
+  };
+  const startNewTemplate = () => {
+    if (!builderPreviewUrl) {
+      setStatus("Hãy chọn ảnh/PDF trước khi tạo template mới.");
+      return;
+    }
+    activateNewTemplateDraft("Đang tạo template mới từ ảnh/PDF đã chọn. Kéo trên ảnh để thêm vùng.");
+  };
+  const defineNewSheet = () => {
+    if (builderPreviewUrl) {
+      activateNewTemplateDraft("Đang define phiếu mới từ ảnh/PDF hiện tại. Kéo trên ảnh để thêm vùng.");
+      return;
+    }
+    pendingDefineNewRef.current = true;
+    setStatus("Chọn ảnh/PDF để define phiếu mới.");
+    sampleInputRef.current?.click();
+  };
+  const resetTemplateDraft = async () => {
+    if (selectedTemplateId) {
+      await loadCustomFormIntoBuilder(selectedTemplateId);
+      if (builderPreviewUrl) setWorkspaceReady(true);
+      return;
+    }
+    setAreas([]);
+    setSelectedAreaKey("");
+    setStatus("Đã reset các vùng của template mới.");
+  };
+  const deleteSelectedArea = () => {
+    if (!selectedAreaKey) return;
+    setAreas(prev => prev.filter(area => areaStableKey(area) !== selectedAreaKey));
+    setSelectedAreaKey("");
+  };
+  const deleteTemplate = async (id, name) => {
+    if (!id) return;
+    if (!window.confirm(`Xoá template "${name || id}"?`)) return;
+    setStatus("Đang xoá template...");
+    try {
+      const res = await fetch(`${API}/custom-forms/${id}`, { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Không xoá được template");
+      if (selectedTemplateId === id) {
+        setSelectedTemplateId("");
+        setSelectedTemplateName("");
+        setActiveBuilderFormId("");
+        setAreas([]);
+        setSelectedAreaKey("");
+        setAreaSource(builderPreviewUrl ? "image" : null);
+        setWorkspaceReady(Boolean(builderPreviewUrl));
+      }
+      onRefreshTemplates?.();
+      setStatus(`Đã xoá template "${name || id}".`);
+    } catch (e) {
+      setStatus(e.message);
+    }
+  };
+  const definedTemplates = Array.isArray(customForms) ? customForms : [];
+  const currentTemplateLabel = selectedTemplateName
+    || definedTemplates.find(form => String(form.id) === String(selectedTemplateId))?.name
+    || selectedTemplateId;
+  const areaSourceLabel = areaSource === "template"
+    ? `template phiếu${currentTemplateLabel ? `: ${currentTemplateLabel}` : ""}`
+    : areaSource === "current_sheet" ? "phiếu hiện tại"
+      : areaSource === "new_template" ? "template mới"
+        : areaSource === "image" ? "ảnh/PDF đã chọn"
+          : "chưa chọn";
+  const builderButton = (base = S.btnSecondary) => ({ ...base, ...S.builderBtn });
+  const builderInput = { ...S.textIn, ...S.builderInput };
+  const builderLabel = { ...S.smallLabel, ...S.builderLabel };
 
 	  return (
 	    <div>
@@ -2276,6 +2509,110 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
         </div>
       </div>
 
+      {!workspaceReady ? (
+        <div style={{ background: "#fff", border: `1px solid ${VJU.border}`, borderRadius: 10, padding: 24, boxShadow: "0px 2px 8px rgba(0,0,0,0.08)" }}>
+          <h2 style={{ margin: "0 0 8px", color: VJU.deepCrimson, fontSize: 24 }}>OCR/QR & Define Areas</h2>
+          <p style={{ margin: "0 0 18px", color: "#8a94a6", fontSize: 15 }}>
+            Chọn ảnh/PDF và template phiếu để kiểm tra OCR/QR hoặc kéo thả tạo vùng nhận dạng.
+          </p>
+          <div style={{ display: "grid", gridTemplateColumns: "minmax(260px, 1fr) minmax(320px, 1.2fr)", gap: 16, alignItems: "start" }}>
+            <div style={{ padding: 16, border: "1px solid #e5e7eb", borderRadius: 8, background: "#fbfcfe" }}>
+              <h3 style={{ margin: "0 0 10px", color: "#333", fontSize: 18 }}>Chọn ảnh / PDF</h3>
+              <p style={{ margin: "0 0 12px", color: "#667085", fontSize: 13, lineHeight: 1.45 }}>
+                Ảnh/PDF này là nền để bạn kéo vùng hoặc xem template đã define.
+              </p>
+              <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                <button style={S.btnPrimary} onClick={() => sampleInputRef.current?.click()}>Chọn ảnh/PDF</button>
+                <button style={S.btnSecondary} onClick={openWorkspaceWithCurrentSheet} disabled={!initialSampleFile && !images?.length}>
+                  Dùng phiếu hiện tại
+                </button>
+                <button style={S.btnSecondary} onClick={defineNewSheet}>Define phiếu mới</button>
+              </div>
+              <input ref={sampleInputRef} type="file" accept=".jpg,.jpeg,.png,.pdf,application/pdf,image/jpeg,image/png" style={{ display: "none" }} onChange={onSamplePick} />
+              {sampleFile?.name && (
+                <div style={{ marginTop: 10, color: "#344054", fontSize: 13 }}>Đã chọn: <b>{sampleFile.name}</b></div>
+              )}
+              {builderPreviewUrl && !workspaceReady && (
+                <button style={{ ...S.btnSecondary, marginTop: 12 }} onClick={startNewTemplate}>Tạo template từ ảnh này</button>
+              )}
+            </div>
+            <div style={{ padding: 16, border: "1px solid #e5e7eb", borderRadius: 8, background: "#fff" }}>
+              <h3 style={{ margin: "0 0 10px", color: "#333", fontSize: 18 }}>Load Template phiếu đã define</h3>
+              <select
+                style={S.textIn}
+                value={selectedTemplateId}
+                onChange={e => {
+                  const id = e.target.value;
+                  setSelectedTemplateId(id);
+                  if (id) loadCustomFormIntoBuilder(id);
+                }}
+              >
+                <option value="">Chọn template phiếu</option>
+                {definedTemplates.map(form => (
+                  <option key={form.id} value={form.id}>{form.name || form.id}</option>
+                ))}
+              </select>
+              {selectedTemplateId && !builderPreviewUrl && (
+                <div style={{ marginTop: 10, padding: 10, borderRadius: 8, background: "#fff8e1", border: "1px solid #f0c36d", color: "#6d4c00", fontSize: 13 }}>
+                  Hãy chọn ảnh/PDF để xem template trên phiếu.
+                </div>
+              )}
+              {!definedTemplates.length && (
+                <div style={{ marginTop: 10, padding: 10, borderRadius: 8, background: "#f8fafc", border: "1px solid #e5e7eb", color: "#667085", fontSize: 13 }}>
+                  Chưa có template nào. Hãy tạo template mới từ ảnh/PDF.
+                </div>
+              )}
+            </div>
+          </div>
+          <div style={{ marginTop: 18 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap", marginBottom: 10 }}>
+              <h3 style={{ margin: 0, color: "#333", fontSize: 18 }}>Danh sách template phiếu đã define</h3>
+              <button style={S.btnSmall} onClick={defineNewSheet}>Define phiếu mới</button>
+            </div>
+            {definedTemplates.length ? (
+              <div style={S.tableWrap}>
+                <table style={S.table}>
+                  <thead>
+                    <tr>
+                      {["Tên template", "Loại phiếu", "Số vùng", "Cập nhật", "Thao tác"].map(h => <th key={h} style={S.th}>{h}</th>)}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {definedTemplates.map(form => (
+                      <tr key={form.id}>
+                        <td style={S.td}><b>{form.name || form.id}</b><div style={{ color: "#98a2b3", fontSize: 12 }}>{form.id}</div></td>
+                        <td style={S.td}>{form.type || form.template_type || "Custom"}</td>
+                        <td style={S.td}>{form.area_count ?? "—"}</td>
+                        <td style={S.td}>{form.updated_at || form.created_at || "—"}</td>
+                        <td style={S.td}>
+                          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                            <button style={S.btnSmall} onClick={() => loadCustomFormIntoBuilder(form.id)}>Dùng template</button>
+                            <button style={S.btnSecondary} onClick={() => loadCustomFormIntoBuilder(form.id)}>Xem / Sửa</button>
+                            <button style={{ ...S.btnSecondary, borderColor: "#cf2e2e", color: "#cf2e2e" }} onClick={() => deleteTemplate(form.id, form.name)}>Xoá</button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div style={{ padding: 16, background: "#f8fafc", border: "1px dashed #d5d8dc", borderRadius: 8, color: "#667085" }}>
+                Chưa có template nào. Hãy chọn ảnh/PDF rồi bấm “Tạo template từ ảnh này”.
+              </div>
+            )}
+          </div>
+          {status && (
+            <div style={{ marginTop: 12, padding: 10, background: "#fff8e1", border: "1px solid #f0c36d", borderRadius: 8, color: "#6d4c00", fontSize: 13 }}>
+              {status}
+            </div>
+          )}
+        </div>
+      ) : (
+      <>
+      <div style={{ marginBottom: 12, padding: "10px 14px", background: "#f0f7ff", border: "1px solid #d0e4f7", borderRadius: 8, color: "#1f4e79", fontSize: 13 }}>
+        Đang xem vùng từ: <b>{areaSourceLabel}</b>
+      </div>
       <div style={{ display: "grid", gridTemplateColumns: "minmax(0,1fr) minmax(260px,320px)", gap: 14, alignItems: "start", overflowX: "auto" }}>
         <div>
           <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginBottom: 10 }}>
@@ -2287,7 +2624,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
               </button>
             ))}
             <button style={S.btnSmall} onClick={() => sampleInputRef.current?.click()}>Chọn ảnh/PDF mẫu</button>
-            <input ref={sampleInputRef} type="file" accept="image/*,.pdf,application/pdf" style={{ display: "none" }} onChange={onSamplePick} />
+            <input ref={sampleInputRef} type="file" accept=".jpg,.jpeg,.png,.pdf,application/pdf,image/jpeg,image/png" style={{ display: "none" }} onChange={onSamplePick} />
           </div>
 
           <div
@@ -2300,7 +2637,14 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
             onMouseUpCapture={() => { if (dragState) setDragState(null); }}
           >
             {builderPreviewUrl ? (
-              <img src={builderPreviewUrl} alt="Ảnh mẫu template" draggable={false} style={S.templateImage} onLoad={e => updatePageSizeFromImage(e.currentTarget)} />
+              <img
+                src={builderPreviewUrl}
+                alt="Ảnh mẫu template"
+                draggable={false}
+                style={S.templateImage}
+                onLoad={e => updatePageSizeFromImage(e.currentTarget)}
+                onError={() => setStatus("Không hiển thị được ảnh mẫu. Hãy dùng JPG/PNG hoặc PDF; HEIC không được trình duyệt hỗ trợ trực tiếp.")}
+              />
             ) : (
               <div style={{ padding: 50, textAlign: "center", color: "#999" }}>Chọn ảnh mẫu hoặc upload ảnh ở tab Upload.</div>
             )}
@@ -2468,22 +2812,43 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           </div>
         </div>
 
-        <div style={S.sidePanel}>
+        <div style={S.builderSidePanel}>
           <h3 style={{ ...S.secTitle, marginTop: 0 }}>Define Areas</h3>
           <div style={{ fontSize: 12, color: "#666", lineHeight: 1.5 }}>
             Kéo trên ảnh để tạo vùng. Tọa độ lưu theo template <b>{pageW}x{pageH}</b>.
           </div>
+          <label style={builderLabel}>Chọn template phiếu</label>
+          <select
+            style={builderInput}
+            value={selectedTemplateId}
+            onChange={e => {
+              const id = e.target.value;
+              setSelectedTemplateId(id);
+              if (id) loadCustomFormIntoBuilder(id);
+              else {
+                setSelectedTemplateName("");
+                setActiveBuilderFormId("");
+                setAreas([]);
+                setAreaSource(builderPreviewUrl ? "image" : null);
+              }
+            }}
+          >
+            <option value="">Template mới / chưa chọn</option>
+            {definedTemplates.map(form => (
+              <option key={form.id} value={form.id}>{form.name || form.id}</option>
+            ))}
+          </select>
           {calibratedSampleUrl && (
             <div style={{ marginTop: 8, padding: 10, background: "#fff8e1", border: "1px solid #f0c36d", borderRadius: 8, color: "#6d4c00", fontSize: 12, lineHeight: 1.45 }}>
               {areasStaleAfterCalibration
-                ? "Ảnh đã được căn chỉnh, các vùng cũ có thể không còn khớp. Test vùng và Áp dụng OMR template đang bị khóa cho tới khi bạn chỉnh lại hoặc vẽ thêm vùng."
+                ? "Ảnh đã được căn chỉnh, các vùng cũ có thể không còn khớp. Test vùng và Lưu template đang bị khóa cho tới khi bạn chỉnh lại hoặc vẽ thêm vùng."
                 : normalizationMode === "marker"
                   ? "Đã căn chỉnh ảnh bằng marker. Hãy vẽ vùng trên ảnh đã căn chỉnh."
                   : "Sau khi calibration, hãy vẽ/lưu lại các vùng OMR trên ảnh đã căn chỉnh."}
             </div>
           )}
-          <label style={S.smallLabel}>Tên form/mẫu phiếu khác</label>
-          <input style={S.textIn} value={formName} onChange={e => setFormName(e.target.value)} placeholder="VD: Phiếu thi tuyển sinh 2026" />
+          <label style={builderLabel}>Tên form/mẫu phiếu khác</label>
+          <input style={builderInput} value={formName} onChange={e => setFormName(e.target.value)} placeholder="VD: Phiếu thi tuyển sinh 2026" />
           <label style={{ display: "flex", gap: 8, alignItems: "flex-start", marginTop: 10, fontSize: 12, color: "#1f4e79", lineHeight: 1.35 }}>
             <input
               type="checkbox"
@@ -2498,12 +2863,15 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
             </span>
           </label>
           <div style={{ marginTop: 12, display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button style={S.btnSmall} onClick={addArea}>+ Thêm vùng</button>
-            <button style={{ ...S.btnSecondary, ...(canUseAreas ? {} : S.btnDisabled) }} onClick={testSelectedArea} disabled={!canUseAreas}>Test vùng</button>
-            <button style={S.btnSecondary} onClick={extractOcrNow}>Đọc OCR/QR ngay</button>
-            <button style={S.btnPrimary} onClick={saveAreas}>Lưu JSON</button>
-            <button style={{ ...S.btnPrimary, background: "#2e7d32", ...(canUseAreas ? {} : S.btnDisabled) }} onClick={applyOmrTemplate} disabled={!canUseAreas}>Áp dụng OMR template</button>
-            <button style={{ ...S.btnSmall, background: "#f0f7ff", color: "#1f4e79", borderColor: "#2e75b6" }} 
+            <button style={builderButton(S.btnSmall)} onClick={defineNewSheet}>Define phiếu mới</button>
+            <button style={builderButton(S.btnSecondary)} onClick={startNewTemplate}>Tạo template mới</button>
+            <button style={builderButton(S.btnSmall)} onClick={addArea}>+ Thêm vùng</button>
+            <button style={builderButton(S.btnSecondary)} onClick={deleteSelectedArea} disabled={!selectedAreaKey}>Xoá vùng đang chọn</button>
+            <button style={builderButton(S.btnSecondary)} onClick={resetTemplateDraft}>Reset thay đổi</button>
+            <button style={{ ...builderButton(S.btnSecondary), ...(canUseAreas ? {} : S.btnDisabled) }} onClick={testSelectedArea} disabled={!canUseAreas}>Test OCR vùng này</button>
+            <button style={builderButton(S.btnSecondary)} onClick={extractOcrNow}>Đọc OCR/QR ngay</button>
+            <button style={{ ...builderButton(S.btnPrimary), background: "#2e7d32", ...(canUseAreas ? {} : S.btnDisabled) }} onClick={applyOmrTemplate} disabled={!canUseAreas}>Lưu template</button>
+            <button style={{ ...builderButton(S.btnSmall), background: "#f0f7ff", color: "#1f4e79", borderColor: "#2e75b6" }} 
                     onClick={() => setShowWizard(true)} disabled={!sampleFile}>
               🛠️ Calibrate Wizard
             </button>
@@ -2511,9 +2879,9 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           {selectedArea?.type === "omr" && (
             <div style={{ marginTop: 12, padding: 10, background: "#f0fff4", border: "1px solid #b7efc9", borderRadius: 8, fontSize: 12 }}>
               <div style={{ fontWeight: 700, color: "#276221", marginBottom: 8 }}>Cấu hình vùng OMR/Bubble</div>
-              <label style={S.smallLabel}>Loại vùng nghiệp vụ</label>
+              <label style={builderLabel}>Loại vùng nghiệp vụ</label>
               <select
-                style={S.textIn}
+                style={builderInput}
                 value={selectedArea.semanticType || "CUSTOM"}
                 onChange={e => updateArea(selectedIdx, withSemanticPreset(selectedArea, e.target.value))}
               >
@@ -2521,13 +2889,13 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                   <option key={preset.semanticType} value={preset.semanticType}>{preset.label}</option>
                 ))}
               </select>
-              <label style={S.smallLabel}>Block name</label>
-              <input style={S.textIn} value={selectedArea.blockName || selectedArea.key || ""} onChange={e => updateArea(selectedIdx, { blockName: e.target.value })} placeholder="VD: BatBuoc_Toan hoặc SBD" />
+              <label style={builderLabel}>Block name</label>
+              <input style={builderInput} value={selectedArea.blockName || selectedArea.key || ""} onChange={e => updateArea(selectedIdx, { blockName: e.target.value })} placeholder="VD: BatBuoc_Toan hoặc SBD" />
               <div style={{ display: "grid", gridTemplateColumns: "1.2fr 0.8fr 0.8fr", gap: 8, marginTop: 8 }}>
                 <div>
-                  <label style={S.smallLabel}>Prefix label</label>
+                  <label style={builderLabel}>Prefix label</label>
                   <input
-                    style={S.textIn}
+                    style={builderInput}
                     value={selectedArea.labelPrefix || ""}
                     onChange={e => {
                       const labelPrefix = e.target.value;
@@ -2539,10 +2907,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                   />
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Bắt đầu từ</label>
+                  <label style={builderLabel}>Bắt đầu từ</label>
                   <input
                     type="number"
-                    style={S.textIn}
+                    style={builderInput}
                     value={selectedArea.labelStart || 1}
                     onChange={e => {
                       const labelStart = Number(e.target.value);
@@ -2553,17 +2921,17 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                   />
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Số lượng</label>
+                  <label style={builderLabel}>Số lượng</label>
                   <input
                     type="number"
-                    style={S.textIn}
+                    style={builderInput}
                     value={physicalCountForArea(selectedArea)}
                     disabled
                   />
                 </div>
               </div>
               <button
-                style={{ ...S.btnSmall, marginTop: 8 }}
+                style={{ ...builderButton(S.btnSmall), marginTop: 8 }}
                 onClick={() => updateArea(selectedIdx, {
                   labelCount: physicalCountForArea(selectedArea),
                   fieldLabels: labelsFromPhysicalGrid(selectedArea),
@@ -2572,7 +2940,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
               >
                 Generate labels
               </button>
-              <label style={{ ...S.smallLabel, display: "flex", alignItems: "center", marginTop: 10, cursor: "pointer", fontSize: 13 }}>
+              <label style={{ ...builderLabel, display: "flex", alignItems: "center", marginTop: 10, cursor: "pointer", fontSize: 13 }}>
                 <input
                   type="checkbox"
                   checked={selectedArea.autoFit !== false}
@@ -2583,10 +2951,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
               </label>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
                 <div>
-                  <label style={S.smallLabel}>Số hàng vật lý</label>
+                  <label style={builderLabel}>Số hàng vật lý</label>
                   <input
                     type="number"
-                    style={S.textIn}
+                    style={builderInput}
                     value={selectedArea.physicalRows || 1}
                     onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { physicalRows: Number(e.target.value), fieldLabelsManual: false }))}
                   />
@@ -2598,10 +2966,10 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                   )}
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Số cột vật lý</label>
+                  <label style={builderLabel}>Số cột vật lý</label>
                   <input
                     type="number"
-                    style={S.textIn}
+                    style={builderInput}
                     value={fixedPhysicalColsForArea(selectedArea) || selectedArea.physicalCols || 1}
                     disabled={Boolean(fixedPhysicalColsForArea(selectedArea))}
                     onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { physicalCols: Number(e.target.value), fieldLabelsManual: false }))}
@@ -2613,17 +2981,17 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                   )}
                 </div>
               </div>
-              <label style={S.smallLabel}>Field labels</label>
-              <input style={S.textIn} value={selectedArea.fieldLabels || ""} onChange={e => updateArea(selectedIdx, { fieldLabels: e.target.value, fieldLabelsManual: true })} placeholder="q1..10 hoặc sbd1..4" />
-              <label style={S.smallLabel}>Field type</label>
-              <select style={S.textIn} value={selectedArea.fieldType || "CUSTOM"} disabled={(selectedArea.semanticType || "CUSTOM") !== "CUSTOM"} onChange={e => updateArea(selectedIdx, syncPhysicalGrid(withFieldTypePreset(selectedArea, e.target.value)))}>
+              <label style={builderLabel}>Field labels</label>
+              <input style={builderInput} value={selectedArea.fieldLabels || ""} onChange={e => updateArea(selectedIdx, { fieldLabels: e.target.value, fieldLabelsManual: true })} placeholder="q1..10 hoặc sbd1..4" />
+              <label style={builderLabel}>Field type</label>
+              <select style={builderInput} value={selectedArea.fieldType || "CUSTOM"} disabled={(selectedArea.semanticType || "CUSTOM") !== "CUSTOM"} onChange={e => updateArea(selectedIdx, syncPhysicalGrid(withFieldTypePreset(selectedArea, e.target.value)))}>
                 <option value="CUSTOM">CUSTOM</option>
                 <option value="QTYPE_MCQ4">QTYPE_MCQ4</option>
                 <option value="QTYPE_INT">QTYPE_INT</option>
                 <option value="QTYPE_TRUE_FALSE">QTYPE_TRUE_FALSE</option>
                 <option value="QTYPE_YES_NO">QTYPE_YES_NO</option>
               </select>
-              <label style={{ ...S.smallLabel, display: "flex", alignItems: "center", marginTop: 10, cursor: "pointer", fontSize: 13 }}>
+              <label style={{ ...builderLabel, display: "flex", alignItems: "center", marginTop: 10, cursor: "pointer", fontSize: 13 }}>
                 <input
                   type="checkbox"
                   checked={!selectedArea.excludeFromAnswerKey}
@@ -2636,46 +3004,46 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                 <summary style={{ cursor: "pointer", fontWeight: 700, color: "#1f4e79" }}>Advanced geometry</summary>
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
                 <div>
-                  <label style={S.smallLabel}>Origin X</label>
-                  <input type="number" style={S.textIn} value={(selectedArea.origin || selectedArea.box || [0, 0])[0]} onChange={e => updateOrigin(selectedIdx, 0, e.target.value)} />
+                  <label style={builderLabel}>Origin X</label>
+                  <input type="number" style={builderInput} value={(selectedArea.origin || selectedArea.box || [0, 0])[0]} onChange={e => updateOrigin(selectedIdx, 0, e.target.value)} />
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Origin Y</label>
-                  <input type="number" style={S.textIn} value={(selectedArea.origin || selectedArea.box || [0, 0])[1]} onChange={e => updateOrigin(selectedIdx, 1, e.target.value)} />
+                  <label style={builderLabel}>Origin Y</label>
+                  <input type="number" style={builderInput} value={(selectedArea.origin || selectedArea.box || [0, 0])[1]} onChange={e => updateOrigin(selectedIdx, 1, e.target.value)} />
                 </div>
               </div>
               {(selectedArea.fieldType || "CUSTOM") === "CUSTOM" && (
                 <>
-                  <label style={S.smallLabel}>Direction</label>
-                  <select style={S.textIn} value={directionForArea(selectedArea)} onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { direction: e.target.value, fieldLabelsManual: false }))}>
+                  <label style={builderLabel}>Direction</label>
+                  <select style={builderInput} value={directionForArea(selectedArea)} onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { direction: e.target.value, fieldLabelsManual: false }))}>
                     <option value="horizontal">horizontal</option>
                     <option value="vertical">vertical</option>
                   </select>
-                  <label style={S.smallLabel}>Bubble values</label>
-                  <input style={S.textIn} value={bubbleValueTextForArea(selectedArea)} onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { fieldType: "CUSTOM", bubbleValues: e.target.value }))} placeholder="A,B,C,D hoặc 0,1,2,..." />
+                  <label style={builderLabel}>Bubble values</label>
+                  <input style={builderInput} value={bubbleValueTextForArea(selectedArea)} onChange={e => updateArea(selectedIdx, syncPhysicalGrid(selectedArea, { fieldType: "CUSTOM", bubbleValues: e.target.value }))} placeholder="A,B,C,D hoặc 0,1,2,..." />
                 </>
               )}
               <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8, marginTop: 8 }}>
                 <div>
-                  <label style={S.smallLabel}>Bubble gap</label>
-                  <input type="number" style={S.textIn} value={selectedArea.bubblesGap || 18} onChange={e => updateOmrNumber(selectedIdx, "bubblesGap", e.target.value)} />
+                  <label style={builderLabel}>Bubble gap</label>
+                  <input type="number" style={builderInput} value={selectedArea.bubblesGap || 18} onChange={e => updateOmrNumber(selectedIdx, "bubblesGap", e.target.value)} />
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Label gap</label>
-                  <input type="number" style={S.textIn} value={selectedArea.labelsGap || 21} onChange={e => updateOmrNumber(selectedIdx, "labelsGap", e.target.value)} />
+                  <label style={builderLabel}>Label gap</label>
+                  <input type="number" style={builderInput} value={selectedArea.labelsGap || 21} onChange={e => updateOmrNumber(selectedIdx, "labelsGap", e.target.value)} />
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Bubble width</label>
-                  <input type="number" style={S.textIn} value={(selectedArea.bubbleDimensions || [19, 19])[0]} onChange={e => updateBubbleDimension(selectedIdx, 0, e.target.value)} />
+                  <label style={builderLabel}>Bubble width</label>
+                  <input type="number" style={builderInput} value={(selectedArea.bubbleDimensions || [19, 19])[0]} onChange={e => updateBubbleDimension(selectedIdx, 0, e.target.value)} />
                 </div>
                 <div>
-                  <label style={S.smallLabel}>Bubble height</label>
-                  <input type="number" style={S.textIn} value={(selectedArea.bubbleDimensions || [19, 19])[1]} onChange={e => updateBubbleDimension(selectedIdx, 1, e.target.value)} />
+                  <label style={builderLabel}>Bubble height</label>
+                  <input type="number" style={builderInput} value={(selectedArea.bubbleDimensions || [19, 19])[1]} onChange={e => updateBubbleDimension(selectedIdx, 1, e.target.value)} />
                 </div>
               </div>
               </details>
               <button
-                style={{ ...S.btnSmall, marginTop: 10 }}
+                style={{ ...builderButton(S.btnSmall), marginTop: 10 }}
                 onClick={() => updateArea(selectedIdx, { ...fitGridToBox(selectedArea), autoFit: false })}
                 disabled={selectedArea.autoFit !== false || !selectedArea.box || selectedArea.box.length !== 4}>
                 Fit grid to box
@@ -2733,8 +3101,13 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
               {testResult.loading ? "Đang đọc..." :
                 testResult.error ? <span style={{ color: "#9c0006" }}>{testResult.error}</span> :
                   <>
-                    <span style={{ color: "#276221" }}>{testResult.text || "Không đọc được text"}</span>
-                    <div style={{ color: "#777", marginTop: 4 }}>Engine: {testResult.provider || "—"}</div>
+                    <span style={{ color: testResult.ok ? "#276221" : "#9c0006" }}>
+                      {testResult.text || testResult.message || "Không đọc được text"}
+                    </span>
+                    <div style={{ color: "#777", marginTop: 4 }}>
+                      Engine: {testResult.engine || testResult.provider || "—"}
+                      {typeof testResult.confidence === "number" ? ` · Confidence: ${(testResult.confidence * 100).toFixed(1)}%` : ""}
+                    </div>
                     {testResult.raw_crop_image && (
                       <div style={{ marginTop: 8 }}>
                         <div style={{ color: "#777", marginBottom: 4 }}>Crop đang test:</div>
@@ -2752,7 +3125,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
           )}
           {testResult?.provider !== "image_read_error" && ocrStatus && !ocrStatus.easyocr && !ocrStatus.paddleocr && (
             <div style={{ marginTop: 12, padding: 10, background: "#fff3cd", border: "1px solid #ffc107", borderRadius: 8, fontSize: 12, color: "#856404" }}>
-              Backend chưa có OCR engine, vùng vẫn lưu được nhưng OCR sẽ để trống cho đến khi cài EasyOCR/PaddleOCR.
+              Chưa cài OCR engine. Cài easyocr trong backend để sử dụng. Vùng vẫn lưu được và không ảnh hưởng Define Areas.
             </div>
           )}
           <div style={{ marginTop: 12, padding: 10, background: "#f0f7ff", border: "1px solid #d0e4f7", borderRadius: 8, fontSize: 12, color: "#555", lineHeight: 1.45 }}>
@@ -2856,7 +3229,7 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
                 Ảnh đã được căn chỉnh, các vùng cũ không còn khớp. Bạn cần vẽ lại vùng hoặc chọn chuyển đổi tọa độ.
               </div>
               <div style={{ fontSize: 13, color: "#444", lineHeight: 1.5, marginBottom: 18 }}>
-                Phase này chưa tự chuyển đổi tọa độ theo perspective matrix. Để tránh crop sai, hệ thống sẽ không cho Test vùng hoặc Áp dụng OMR template khi vùng đang được đánh dấu cũ.
+                Phase này chưa tự chuyển đổi tọa độ theo perspective matrix. Để tránh crop sai, hệ thống sẽ không cho Test vùng hoặc Lưu template khi vùng đang được đánh dấu cũ.
               </div>
               <div style={{ display: "flex", gap: 10, flexWrap: "wrap", justifyContent: "flex-end" }}>
                 <button
@@ -2884,6 +3257,8 @@ function OcrTab({ result, images, onFormSaved, initialSampleFile, activeCustomFo
             </div>
           </div>
         </div>
+      )}
+      </>
       )}
     </div>
   );
@@ -3075,7 +3450,7 @@ function FormsManagementTab({ customForms, activeCustomFormId, activeFormTemplat
       <h3 style={S.secTitle}>Quản lý mẫu phiếu</h3>
       {!customForms.length ? (
         <div style={{ padding: 14, background: "#fff8e1", border: "1px solid #f0c36d", borderRadius: 8, color: "#6d4c00", fontSize: 13 }}>
-          Chưa có mẫu phiếu đã lưu. Vào OCR/QR, kéo vùng OMR và bấm Áp dụng OMR template để tạo mẫu.
+          Chưa có mẫu phiếu đã lưu. Vào OCR/QR, kéo vùng OMR và bấm Lưu template để tạo mẫu.
         </div>
       ) : (
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(260px, 1fr))", gap: 12 }}>
@@ -3297,52 +3672,150 @@ function DashboardPage({ exams, result, onCreateExam, onGrade }) {
 function ExamsPage({ exams, selectedExamId, onSelectExam, onCreate, onUpdate, onDelete, onOpen }) {
   const emptyForm = {
     name: "", subject_name: "", subject_code: "", semester: "", academic_year: "",
-    lecturer_name: "", student_count: "", class_name: "", faculty: "", exam_date: "",
-    exam_time: "", room: "", shift: "", notes: "",
+    lecturer_title: "", lecturer_name: "", student_count: "", class_name: "", faculty: "",
+    training_program: "", exam_date: "", exam_time: "", room: "", shift: "", notes: "",
   };
-  const [form, setForm] = useState(emptyForm);
+  const [form, setForm] = useState({ ...emptyForm, academic_year: currentAcademicYear() });
   const [editingId, setEditingId] = useState("");
+  const [formError, setFormError] = useState("");
   const edit = exam => {
     setEditingId(exam.id);
     setForm({ ...emptyForm, ...exam, student_count: exam.student_count || "" });
+    setFormError("");
   };
-  const reset = () => { setEditingId(""); setForm(emptyForm); };
+  const reset = () => { setEditingId(""); setForm({ ...emptyForm, academic_year: currentAcademicYear() }); setFormError(""); };
+  const updateField = (key, value) => {
+    setForm(prev => {
+      const next = { ...prev, [key]: value };
+      if (key === "faculty" && !(TRAINING_PROGRAMS[value] || []).includes(next.training_program)) {
+        next.training_program = "";
+      }
+      return next;
+    });
+  };
+  const validate = () => {
+    if (!String(form.name || "").trim()) return "Vui lòng nhập tên kỳ thi";
+    if (!String(form.subject_name || "").trim()) return "Vui lòng nhập tên môn học";
+    if (!String(form.subject_code || "").trim()) return "Vui lòng nhập mã môn học";
+    if (!form.semester) return "Vui lòng chọn học kỳ";
+    if (!/^20\d{2}\/20\d{2}$/.test(String(form.academic_year || "").trim())) return "Năm học phải có dạng 2025/2026";
+    if (!form.faculty) return "Vui lòng chọn khoa/viện";
+    if (!form.training_program) return "Vui lòng chọn chương trình đào tạo";
+    if (form.student_count !== "" && (!Number.isInteger(Number(form.student_count)) || Number(form.student_count) < 1 || String(form.student_count).includes("."))) {
+      return "Sĩ số lớp phải là số nguyên lớn hơn 0";
+    }
+    return "";
+  };
   const save = async () => {
-    if (editingId) await onUpdate(editingId, form);
-    else await onCreate(form);
-    reset();
+    const message = validate();
+    if (message) {
+      setFormError(message);
+      return;
+    }
+    const payload = {
+      ...form,
+      academic_year: String(form.academic_year || "").trim(),
+      student_count: form.student_count === "" ? "" : Number(form.student_count),
+    };
+    try {
+      if (editingId) await onUpdate(editingId, payload);
+      else await onCreate(payload);
+      reset();
+    } catch (e) {
+      setFormError(e.message || "Không lưu được kỳ thi");
+    }
   };
-  const field = (key, label, required = false) => (
+  const field = (key, label, required = false, props = {}) => (
     <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#555" }}>
       {label}{required ? " *" : ""}
-      <input style={S.textIn} value={form[key] || ""} onChange={e => setForm(p => ({ ...p, [key]: e.target.value }))} />
+      <input
+        style={S.textIn}
+        value={form[key] || ""}
+        onChange={e => updateField(key, e.target.value)}
+        {...props}
+      />
     </label>
   );
+  const selectField = (key, label, options, required = false, props = {}) => {
+    const { placeholder, ...selectProps } = props;
+    return (
+    <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12, fontWeight: 700, color: "#555" }}>
+      {label}{required ? " *" : ""}
+      <select
+        style={S.textIn}
+        value={form[key] || ""}
+        onChange={e => updateField(key, e.target.value)}
+        {...selectProps}
+      >
+        <option value="">{placeholder || "-- Chọn --"}</option>
+        {options.map(option => (
+          typeof option === "string"
+            ? <option key={option} value={option}>{option}</option>
+            : <option key={option.value} value={option.value}>{option.label}</option>
+        ))}
+      </select>
+    </label>
+    );
+  };
+  const formSection = (title, children) => (
+    <div style={{ border: `1px solid ${VJU.border}`, borderRadius: 10, padding: 14, background: "#fff" }}>
+      <h4 style={{ margin: "0 0 12px", color: VJU.deepCrimson, fontSize: 16 }}>{title}</h4>
+      {children}
+    </div>
+  );
+  const availablePrograms = TRAINING_PROGRAMS[form.faculty] || [];
   return (
     <div>
       <div style={{ background: "#fff", border: "1px solid #e1e5ea", borderRadius: 10, padding: 16, marginBottom: 18 }}>
         <h3 style={{ marginTop: 0 }}>{editingId ? "Sửa kỳ thi" : "Tạo kỳ thi mới"}</h3>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 10 }}>
-          {field("name", "Tên kỳ thi", true)}
-          {field("subject_name", "Tên môn học")}
-          {field("subject_code", "Mã môn học")}
-          {field("semester", "Học kỳ")}
-          {field("academic_year", "Năm học")}
-          {field("lecturer_name", "Tên giảng viên")}
-          {field("student_count", "Sĩ số lớp")}
-          {field("class_name", "Lớp / mã lớp")}
-          {field("faculty", "Khoa / viện")}
-          {field("exam_date", "Ngày thi")}
-          {field("exam_time", "Thời gian thi")}
-          {field("room", "Phòng thi")}
-          {field("shift", "Ca thi")}
+        {formError && <div style={S.error}>{formError}</div>}
+        <div style={{ display: "grid", gap: 12 }}>
+          {formSection("Thông tin kỳ thi", (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 10 }}>
+              {field("name", "Tên kỳ thi", true)}
+              {field("subject_name", "Tên môn học", true)}
+              {field("subject_code", "Mã môn học", true)}
+              {selectField("semester", "Học kỳ", SEMESTER_OPTIONS, true)}
+              {field("academic_year", "Năm học", true, { placeholder: "20__/20__" })}
+            </div>
+          ))}
+          {formSection("Lớp học", (
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 10 }}>
+              {selectField("faculty", "Khoa / viện", FACULTY_OPTIONS, true)}
+              {selectField(
+                "training_program",
+                "Chương trình đào tạo",
+                availablePrograms,
+                true,
+                { disabled: !form.faculty, placeholder: form.faculty ? "-- Chọn chương trình --" : "Chọn khoa/viện trước" }
+              )}
+              {field("class_name", "Lớp / mã lớp")}
+              {field("student_count", "Sĩ số lớp", false, { type: "number", min: 1, step: 1, placeholder: "Ví dụ: 60" })}
+            </div>
+          ))}
+          {formSection("Giảng viên & lịch thi", (
+            <div style={{ display: "grid", gap: 10 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "150px minmax(220px, 1fr)", gap: 10 }}>
+                {selectField("lecturer_title", "Chức danh", LECTURER_TITLE_OPTIONS)}
+                {field("lecturer_name", "Tên giảng viên", false, { placeholder: "Nhập tên giảng viên" })}
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+                {field("exam_date", "Ngày thi", false, { type: "date" })}
+                {field("exam_time", "Thời gian thi", false, { type: "time" })}
+                {field("room", "Phòng thi", false, { placeholder: "Ví dụ: P.301" })}
+                {field("shift", "Ca thi", false, { placeholder: "Ví dụ: Ca 1" })}
+              </div>
+            </div>
+          ))}
+          {formSection("Ghi chú", (
+            <textarea
+              style={{ ...S.textIn, minHeight: 78, width: "100%" }}
+              placeholder="Ghi chú thêm về kỳ thi..."
+              value={form.notes || ""}
+              onChange={e => updateField("notes", e.target.value)}
+            />
+          ))}
         </div>
-        <textarea
-          style={{ ...S.textIn, marginTop: 10, minHeight: 70, width: "100%" }}
-          placeholder="Ghi chú"
-          value={form.notes || ""}
-          onChange={e => setForm(p => ({ ...p, notes: e.target.value }))}
-        />
         <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
           <button style={S.btnPrimary} onClick={save}>{editingId ? "Lưu thay đổi" : "Tạo kỳ thi"}</button>
           {editingId && <button style={S.btnSecondary} onClick={reset}>Huỷ sửa</button>}
@@ -3351,12 +3824,21 @@ function ExamsPage({ exams, selectedExamId, onSelectExam, onCreate, onUpdate, on
       <div style={{ background: "#fff", border: "1px solid #e1e5ea", borderRadius: 10, padding: 16 }}>
         <h3 style={{ marginTop: 0 }}>Danh sách kỳ thi</h3>
         {exams.length ? exams.map(exam => (
-          <div key={exam.id} style={{ display: "grid", gridTemplateColumns: "1.7fr 1fr 1fr 1fr 1fr auto", gap: 10, alignItems: "center", padding: "10px 0", borderTop: "1px solid #f0f0f0" }}>
+          <div key={exam.id} style={{ display: "grid", gridTemplateColumns: "1.5fr 1.6fr 1.2fr 1.4fr auto", gap: 10, alignItems: "center", padding: "12px 0", borderTop: "1px solid #f0f0f0" }}>
             <div><b>{exam.name}</b><div style={{ fontSize: 12, color: "#777" }}>{exam.created_at || ""}</div></div>
-            <div>{exam.subject_name || "—"}</div>
-            <div>{exam.subject_code || "—"}</div>
-            <div>{exam.semester || "—"}</div>
-            <div>{exam.lecturer_name || "—"} · {exam.graded_count || 0} phiếu</div>
+            <div>
+              <div>{exam.subject_name || "—"} · {exam.subject_code || "—"}</div>
+              <div style={{ fontSize: 12, color: "#777" }}>{semesterLabel(exam.semester)} · {exam.academic_year || "—"}</div>
+            </div>
+            <div>
+              <div>{facultyLabel(exam.faculty)}</div>
+              <div style={{ fontSize: 12, color: "#777" }}>{exam.training_program || "—"}</div>
+            </div>
+            <div>
+              <div>{lecturerDisplay(exam)}</div>
+              <div style={{ fontSize: 12, color: "#777" }}>{exam.student_count || "—"} SV · {exam.graded_count || 0} phiếu</div>
+              <div style={{ fontSize: 12, color: "#777" }}>{exam.exam_date || "—"} {exam.exam_time || ""} · {exam.room || "—"} · {exam.shift || "—"}</div>
+            </div>
             <div style={{ display: "flex", gap: 6 }}>
               <button style={S.btnSmall} onClick={() => { onSelectExam(exam.id); onOpen?.(exam); }}>Xem</button>
               <button style={S.btnSmall} onClick={() => edit(exam)}>Sửa</button>
@@ -3646,21 +4128,45 @@ export default function App() {
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Không tải được kết quả kỳ thi");
       const exam = exams.find(item => item.id === examId);
-      const rows = (data.sheets || []).map(sheet => ({
-        ...(sheet.corrected_result && Object.keys(sheet.corrected_result).length ? sheet.corrected_result : sheet.auto_result || {}),
-        __sheet_id: sheet.id,
-        exam_id: sheet.exam_id,
-        exam_name: sheet.exam_name,
-      }));
+      const sheets = data.sheets || [];
+      const rows = sheets.map(sheet => {
+        const base = hasUsableResultData(sheet.corrected_result)
+          ? sheet.corrected_result
+          : sheet.auto_result || {};
+        return {
+          ...base,
+          file_id: sheet.file_id || base.file_id || "",
+          __sheet_id: sheet.id,
+          job_id: sheet.job_id,
+          row_index: sheet.row_index,
+          exam_id: sheet.exam_id,
+          exam_name: sheet.exam_name,
+          template_type: sheet.template_type || base.template_type || "",
+          templateMode: sheet.templateMode || base.templateMode || sheet.template_type || "",
+          customFormId: sheet.customFormId || base.customFormId || "",
+          answerSections: sheet.answerSections || base.answerSections || {},
+          answers: sheet.answers || base.answers || {},
+          scoring: sheet.scoring || base.scoring || {},
+          infoFields: sheet.infoFields || base.infoFields || [],
+          original_image_url: sheet.original_image_url,
+          checked_image_url: sheet.checked_image_url,
+          original_image_path: sheet.original_image_path,
+          checked_image_path: sheet.checked_image_path,
+        };
+      });
+      const templateTypes = Array.from(new Set(sheets.map(sheet => sheet.template_type).filter(Boolean)));
+      const nextTemplateMode = templateTypes.length === 1 ? templateTypes[0] : "vju";
       setResult(prev => ({
-        ...(prev || {}),
         job_id: rows[0]?.job_id || "",
         count: rows.length,
         rows,
-        templateMode: prev?.templateMode || "vju",
-        templateLabel: prev?.templateLabel || "Mẫu phiếu VJU",
-        answerSections: prev?.answerSections || answerSections,
-        scoring: prev?.scoring || scoring,
+        templateMode: nextTemplateMode,
+        templateLabel: templateTypes.length > 1
+          ? "Nhiều loại template"
+          : nextTemplateMode === "custom" ? "Custom template" : "Mẫu phiếu VJU",
+        answerSections: nextTemplateMode === "custom" && prev?.answerSections ? prev.answerSections : answerSections,
+        scoring: scoring,
+        mixedTemplateTypes: templateTypes,
         examId,
         examName: exam?.name || rows[0]?.exam_name || "",
       }));
@@ -3669,6 +4175,48 @@ export default function App() {
       setError(e.message);
     }
   }, [answerSections, exams, scoring]);
+
+  const rowFromSheet = useCallback((sheet) => {
+    const base = hasUsableResultData(sheet.corrected_result)
+      ? sheet.corrected_result
+      : sheet.auto_result || {};
+    return {
+      ...base,
+      file_id: sheet.file_id || base.file_id || "",
+      __sheet_id: sheet.id,
+      job_id: sheet.job_id,
+      row_index: sheet.row_index,
+      exam_id: sheet.exam_id,
+      exam_name: sheet.exam_name,
+      template_type: sheet.template_type || base.template_type || "",
+      templateMode: sheet.templateMode || base.templateMode || sheet.template_type || "",
+      customFormId: sheet.customFormId || base.customFormId || "",
+      answerSections: sheet.answerSections || base.answerSections || {},
+      answers: sheet.answers || base.answers || {},
+      scoring: sheet.scoring || base.scoring || {},
+      infoFields: sheet.infoFields || base.infoFields || [],
+      original_image_url: sheet.original_image_url,
+      checked_image_url: sheet.checked_image_url,
+      original_image_path: sheet.original_image_path,
+      checked_image_path: sheet.checked_image_path,
+    };
+  }, []);
+
+  const openResultRow = useCallback(async (row) => {
+    if (!row?.__sheet_id) {
+      setDetailRow(row);
+      return;
+    }
+    try {
+      const res = await fetch(`${API}/api/sheets/${encodeURIComponent(row.__sheet_id)}`);
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.detail || "Không tải được chi tiết phiếu");
+      setDetailRow(rowFromSheet(data.sheet));
+    } catch (e) {
+      setError(e.message);
+      setDetailRow(row);
+    }
+  }, [rowFromSheet]);
 
   useEffect(() => {
     if (tab === "result" && selectedResultExamId) loadExamResult(selectedResultExamId);
@@ -3852,6 +4400,21 @@ export default function App() {
   const resultQuestions = Object.values(resultAnswerSections).flat();
   const resultIsCustom = result?.templateMode === "custom";
   const resultScoring = result?.scoring || scoring;
+  const sectionsForRow = row => (
+    row?.answerSections && Object.keys(row.answerSections).length
+      ? row.answerSections
+      : resultAnswerSections
+  );
+  const answersForRow = row => (
+    row?.answers && Object.keys(row.answers).length
+      ? row.answers
+      : answers
+  );
+  const scoringForRow = row => (
+    row?.scoring && Object.keys(row.scoring).length
+      ? row.scoring
+      : resultScoring
+  );
   const resultTemplateChanged = resultIsCustom && result?.answerSections && JSON.stringify(result.answerSections) !== JSON.stringify(resultAnswerSections);
   const errorCount = result ? analyzeErrors(result.rows, resultAnswerSections).filter(r => r.severity !== "ok").length : 0;
   const customRowScore = row => resultQuestions.reduce((sum, q) => {
@@ -3860,6 +4423,12 @@ export default function App() {
     const state = classify(student, correct);
     return sum + scoreForState(state, resultScoring);
   }, 0);
+
+  const deleteUrlForResultRow = (row, rowIndex) => (
+    row.__sheet_id
+      ? `${API}/api/sheets/${encodeURIComponent(row.__sheet_id)}`
+      : `${API}/jobs/${row.job_id || result.job_id}/rows/${row.row_index ?? rowIndex}`
+  );
 
   const deleteResultRow = async (rowIndex) => {
     if (!result) return;
@@ -3870,16 +4439,46 @@ export default function App() {
     if (!ok) return;
 
     try {
-      const res = await fetch(`${API}/jobs/${result.job_id}/rows/${rowIndex}`, { method: "DELETE" });
+      const deleteUrl = deleteUrlForResultRow(row, rowIndex);
+      const res = await fetch(deleteUrl, { method: "DELETE" });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Không xoá được phiếu");
 
-      setResult(prev => {
-        if (!prev) return prev;
-        const rows = prev.rows.filter((_, i) => i !== rowIndex);
-        return { ...prev, rows, count: rows.length };
-      });
+      if (selectedResultExamId) await loadExamResult(selectedResultExamId);
+      else {
+        setResult(prev => {
+          if (!prev) return prev;
+          const rows = prev.rows.filter((_, i) => i !== rowIndex);
+          return { ...prev, rows, count: rows.length };
+        });
+      }
       setDetailRow(prev => (prev?.file_id === row.file_id ? null : prev));
+      setError("");
+    } catch (e) {
+      setError(e.message);
+    }
+  };
+
+  const deleteAllResultRows = async () => {
+    if (!result?.rows?.length) return;
+    const ok = window.confirm(`Xóa tất cả ${result.rows.length} phiếu trong bảng hiện tại? Kết quả và sửa tay của các phiếu này sẽ bị xóa.`);
+    if (!ok) return;
+
+    try {
+      const failures = [];
+      for (let i = 0; i < result.rows.length; i += 1) {
+        const row = result.rows[i];
+        const res = await fetch(deleteUrlForResultRow(row, i), { method: "DELETE" });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) failures.push(data.detail || row.file_id || `Dòng ${i + 1}`);
+      }
+      if (failures.length) {
+        throw new Error(`Không xoá được ${failures.length} phiếu: ${failures.slice(0, 3).join(", ")}${failures.length > 3 ? "..." : ""}`);
+      }
+
+      if (selectedResultExamId) await loadExamResult(selectedResultExamId);
+      else setResult(prev => prev ? { ...prev, rows: [], count: 0 } : prev);
+      setDetailRow(null);
       setError("");
     } catch (e) {
       setError(e.message);
@@ -4047,7 +4646,7 @@ export default function App() {
                 )}
               </div>
               {templateMode === "custom" && !customForms.length && (
-                <div style={{ fontSize: 12, color: "#856404", marginTop: 8 }}>PDF/ảnh đã upload chỉ là phiếu cần chấm. Với “Mẫu phiếu khác”, bạn cần mở Form Builder, dùng PDF/ảnh đó làm mẫu, kéo vùng OMR và bấm “Áp dụng OMR template” để lưu form trước.</div>
+                <div style={{ fontSize: 12, color: "#856404", marginTop: 8 }}>PDF/ảnh đã upload chỉ là phiếu cần chấm. Với “Mẫu phiếu khác”, bạn cần mở Form Builder, dùng PDF/ảnh đó làm mẫu, kéo vùng OMR và bấm “Lưu template” để lưu form trước.</div>
               )}
             </div>
             <div style={S.dropzone} onDrop={onDrop} onDragOver={e => e.preventDefault()}
@@ -4119,7 +4718,7 @@ export default function App() {
               <div style={{ marginBottom: 14, padding: "10px 14px", border: "1px solid #ffc107", background: "#fff3cd", borderRadius: 8, fontSize: 13, color: "#856404" }}>
                 {customTemplateError
                   ? <>⚠️ Lỗi tải template: {customTemplateError}. <button style={{ ...S.btnSmall, marginLeft: 8 }} onClick={() => fetchCustomTemplate(customFormId)}>🔄 Thử lại</button></>
-                  : <>Chưa tải được danh sách câu từ custom form. <button style={{ ...S.btnSmall, marginLeft: 8 }} onClick={() => fetchCustomTemplate(customFormId)}>🔄 Tải lại</button> hoặc quay lại Upload chọn lại mẫu / bấm Áp dụng OMR template lại.</>
+                  : <>Chưa tải được danh sách câu từ custom form. <button style={{ ...S.btnSmall, marginLeft: 8 }} onClick={() => fetchCustomTemplate(customFormId)}>🔄 Tải lại</button> hoặc quay lại Upload chọn lại mẫu / bấm Lưu template lại.</>
                 }
               </div>
             )}
@@ -4375,7 +4974,7 @@ export default function App() {
                     const hasError = analyzed.severity !== "ok";
                     return (
                       <tr key={i} style={{ ...(i % 2 ? S.trOdd : S.trEven), cursor: "pointer", outline: hasError ? "2px solid #ff980044" : "none" }}
-                        onClick={() => setDetailRow(row)}>
+                        onClick={() => openResultRow(row)}>
                         <td style={S.td}>{i + 1}</td>
                         <td style={{ ...S.td, fontSize: 11 }}>{row.file_id}{hasError && <span style={{ marginLeft: 4, fontSize: 10, color: "#ff6f00" }}>⚠️</span>}</td>
                         {resultIsCustom ? Object.entries(resultAnswerSections).map(([section, qs]) => {
@@ -4396,16 +4995,16 @@ export default function App() {
                         <td style={{ ...S.td, fontWeight: "bold", background: tbg }}>{total}</td>
                         <td style={{ ...S.td, ...S.stickyActionCell }}>
                           <div style={S.rowActions}>
-                          <button style={S.btnView} onClick={e => { e.stopPropagation(); setDetailRow(row); }}>Xem</button>
+                          <button style={{ ...S.btnView, ...S.rowActionBtn }} onClick={e => { e.stopPropagation(); openResultRow(row); }}>Xem</button>
                           <a
-                            href={`${API}/jobs/${result.job_id}/images/${encodeURIComponent(row.file_id || "")}`}
+                            href={rowImageUrl(row, "checked")}
                             target="_blank"
                             rel="noreferrer"
-                            style={{ ...S.btnView, textDecoration: "none", display: "inline-block" }}
+                            style={{ ...S.btnView, ...S.rowActionBtn, textDecoration: "none" }}
                             onClick={e => e.stopPropagation()}>
                             Detect
                           </a>
-                          <button style={S.btnDelete} onClick={e => { e.stopPropagation(); deleteResultRow(i); }}>Xóa</button>
+                          <button style={{ ...S.btnDelete, ...S.rowActionBtn }} onClick={e => { e.stopPropagation(); deleteResultRow(i); }}>Xóa</button>
                           </div>
                         </td>
                       </tr>
@@ -4419,6 +5018,7 @@ export default function App() {
               <a href={`${API}/download/${result.job_id}/csv`} style={{ ...S.btnSecondary, ...S.resultActionBtn }}>Tải CSV</a>
               <button style={{ ...S.btnSecondary, ...S.resultActionBtn }} onClick={loadVisualImages}>Xem ảnh detect</button>
               <button style={{ ...S.btnSecondary, ...S.resultActionBtn }} onClick={() => { setResult(null); setImages([]); setTab("upload"); }}>Chấm lại</button>
+              <button style={{ ...S.btnDelete, ...S.resultActionBtn }} onClick={deleteAllResultRows}>Xóa tất cả</button>
             </div>
             {visualImages && (
               <div style={{ marginTop: 14, padding: 12, background: "#fff", border: "1px solid #ddd", borderRadius: 10 }}>
@@ -4446,6 +5046,8 @@ export default function App() {
           images={images}
           initialSampleFile={builderSampleFile}
           activeCustomFormId={templateMode === "custom" ? customFormId : ""}
+          customForms={customForms}
+          onRefreshTemplates={loadCustomForms}
           onFormSaved={(form) => { loadCustomForms(); setTemplateMode("custom"); setCustomFormId(form.form_id); if (form.template) { setCustomTemplate(form.template); setCustomTemplateAreas(form.areas || []); setCustomAnswerFields(form.answerFields || form.answer_fields || []); setCustomTemplateError(""); } fetchCustomTemplate(form.form_id); setResult(null); setDetailRow(null); setTab("upload"); }}
         />}
         {tab === "forms" && <FormsManagementTab
@@ -4485,11 +5087,11 @@ export default function App() {
       {detailRow && (
         <DetailModal
           row={detailRow}
-          answers={answers}
+          answers={answersForRow(detailRow)}
           corrections={{}}
-          sections={resultAnswerSections}
-          scoring={resultScoring}
-          originalImageUrl={originalImageUrlForRow(result?.job_id, detailRow)}
+          sections={sectionsForRow(detailRow)}
+          scoring={scoringForRow(detailRow)}
+          originalImageUrl={rowImageUrl(detailRow, "original")}
           onCorrect={() => { }}
           onClose={() => setDetailRow(null)}
           allowEdit={false}
@@ -4584,6 +5186,7 @@ const S = {
   btnDanger: { background: "rgba(207,46,46,0.05)", color: VJU.alert, border: `1px solid ${VJU.alert}`, padding: "8px 14px", borderRadius: 999, cursor: "pointer", fontSize: 14, minHeight: 36 },
   btnView: { background: "#fff", color: VJU.crimson, border: `1px solid ${VJU.crimson}`, padding: "6px 12px", borderRadius: 999, cursor: "pointer", fontSize: 13, minHeight: 34 },
   btnDelete: { background: VJU.alert, color: "#fff", border: `1px solid ${VJU.alert}`, padding: "6px 12px", borderRadius: 999, cursor: "pointer", fontSize: 13, minHeight: 34 },
+  rowActionBtn: { width: 74, height: 38, minWidth: 74, minHeight: 38, padding: "0 10px", display: "inline-flex", alignItems: "center", justifyContent: "center", boxSizing: "border-box", lineHeight: "18px", fontWeight: 700, whiteSpace: "nowrap" },
   resultActionBtn: { height: 48, minHeight: 48, minWidth: 126, padding: "0 24px", borderRadius: 999, fontSize: 16, lineHeight: "20px", fontWeight: 700, width: "auto" },
   error: { background: "rgba(207,46,46,0.06)", border: `1px solid ${VJU.alert}`, borderRadius: 8, padding: "12px 16px", marginBottom: 12, color: "#8F1F1E", fontSize: 14 },
   alignmentWarning: { marginBottom: 12, padding: "12px 16px", background: "rgba(252,185,0,0.12)", borderRadius: 8, border: `1px solid ${VJU.warning}`, boxShadow: "0px 2px 8px rgba(0,0,0,0.08)" },
@@ -4613,6 +5216,10 @@ const S = {
   resizeSW: { left: -6, bottom: -6, cursor: "nesw-resize" },
   resizeSE: { right: -6, bottom: -6, cursor: "nwse-resize" },
   sidePanel: { background: "#fff7f7", border: "1px solid #f3c2c2", borderRadius: 8, padding: 14 },
+  builderSidePanel: { background: "#fff7f7", border: "1px solid #f3c2c2", borderRadius: 8, padding: 12, fontSize: 12 },
+  builderBtn: { minHeight: 32, height: 32, padding: "0 11px", fontSize: 12, lineHeight: "16px", borderRadius: 999, boxShadow: "none", width: "auto", minWidth: 0 },
+  builderInput: { minHeight: 34, padding: "6px 9px", borderRadius: 7, fontSize: 13, lineHeight: "18px", minWidth: 0, width: "100%", maxWidth: "100%", boxSizing: "border-box" },
+  builderLabel: { fontSize: 11, margin: "7px 0 3px", lineHeight: "14px" },
   overlay: { position: "fixed", inset: 0, background: "#0008", zIndex: 1000, display: "flex", alignItems: "center", justifyContent: "center", padding: 12 },
   modal: { background: "#fff", borderRadius: 10, width: "100%", maxWidth: 1120, maxHeight: "90vh", overflow: "hidden", display: "flex", flexDirection: "column", boxSizing: "border-box", minWidth: 0, boxShadow: "0px 12px 24px rgba(0,0,0,0.20)" },
   mHead: { background: VJU.deepCrimson, color: "#fff", padding: "14px 20px", display: "flex", justifyContent: "space-between", alignItems: "center" },

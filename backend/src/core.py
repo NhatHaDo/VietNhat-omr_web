@@ -157,6 +157,15 @@ class ImageInstanceOps:
         INT_BLOCK_MIN_GAP = float(
             getattr(threshold_params, "INT_BLOCK_MIN_GAP", 15)
         )
+        INT_BLOCK_RELAXED_MAX_INNER_MEAN = float(
+            getattr(threshold_params, "INT_BLOCK_RELAXED_MAX_INNER_MEAN", 205)
+        )
+        INT_BLOCK_STRONG_GAP = float(
+            getattr(threshold_params, "INT_BLOCK_STRONG_GAP", 20)
+        )
+        INT_BLOCK_STRONG_GAP_TO_MEDIAN = float(
+            getattr(threshold_params, "INT_BLOCK_STRONG_GAP_TO_MEDIAN", 20)
+        )
         metrics = []
         for index, bubble in enumerate(field_block_bubbles):
             x, y = int(bubble.x + field_block.shift), int(bubble.y)
@@ -190,15 +199,30 @@ class ImageInstanceOps:
         # Conservative QTYPE_INT guards for printed digit bubbles. Empty printed
         # digits often have dark text/outline noise, but they remain light and
         # very close to the next candidate within the same column.
-        passes_int_guards = (
+        passes_primary_guards = (
             best["mean"] <= INT_BLOCK_MAX_INNER_MEAN
             and second_gap >= INT_BLOCK_MIN_GAP
         )
-        clearly_marked = (
-            passes_int_guards
+        passes_relaxed_strong_gap = (
+            best["mean"] <= INT_BLOCK_RELAXED_MAX_INNER_MEAN
+            and second_gap >= INT_BLOCK_STRONG_GAP
+            and median_gap >= INT_BLOCK_STRONG_GAP_TO_MEDIAN
+        )
+        passes_int_guards = passes_primary_guards or passes_relaxed_strong_gap
+        # For small printed digit bubbles (CCCD/SBD), fill_ratio is noisy:
+        # printed numbers and circle borders can have a higher fill ratio than
+        # a real but compact mark. When the primary dark/gap guards pass, mean
+        # contrast is a safer signal than fill spread. Keep the fill check for
+        # relaxed/light candidates so old high-mean, tiny-gap false positives
+        # stay rejected.
+        passes_primary_clear_mark = passes_primary_guards and median_gap >= 12.0
+        passes_relaxed_clear_mark = (
+            passes_relaxed_strong_gap
+            and not passes_primary_guards
             and median_gap >= 12.0
             and (fill_gap >= 0.03 or best["fill_ratio"] >= median_fill * 1.25)
         )
+        clearly_marked = passes_primary_clear_mark or passes_relaxed_clear_mark
 
         close_strong = [
             item
@@ -218,22 +242,67 @@ class ImageInstanceOps:
             item["second_gap"] = second_gap
             item["median_gap"] = median_gap
             item["passes_int_guards"] = passes_int_guards
-
-        if field_block.name in {"CCCD", "SoBaoDanh"} or self.save_image_level >= 5:
-            for item in sorted(metrics, key=lambda data: data["index"]):
-                bubble = item["bubble"]
-                logger.info(
-                    f"[integer-detect] block={field_block.name} "
-                    f"col={block_q_strip_no} digit={bubble.field_value} "
-                    f"xywh=({item['x']},{item['y']},{box_w},{box_h}) "
-                    f"mean={item['mean']:.2f} fill={item['fill_ratio']:.3f} "
-                    f"absolute={item['absolute']} selected={item['selected']} "
-                    f"rank={item['rank']} median_gap={item['median_gap']:.2f} "
-                    f"second_gap={item['second_gap']:.2f} "
-                    f"INT_BLOCK_MAX_INNER_MEAN={INT_BLOCK_MAX_INNER_MEAN:.2f} "
-                    f"INT_BLOCK_MIN_GAP={INT_BLOCK_MIN_GAP:.2f} "
-                    f"passes_int_guards={item['passes_int_guards']}"
+            item["passes_primary_guards"] = passes_primary_guards
+            item["passes_relaxed_strong_gap"] = passes_relaxed_strong_gap
+            if item is not best:
+                item["decision"] = "not_best_candidate"
+                item["rejection_reason"] = "ranked_below_best"
+            elif clearly_marked:
+                item["decision"] = "selected"
+                item["rejection_reason"] = ""
+            elif best["mean"] > INT_BLOCK_RELAXED_MAX_INNER_MEAN:
+                item["decision"] = "rejected_too_light"
+                item["rejection_reason"] = (
+                    f"best_inner>{INT_BLOCK_RELAXED_MAX_INNER_MEAN:g}"
                 )
+            elif second_gap < INT_BLOCK_MIN_GAP:
+                item["decision"] = "rejected_uncertain"
+                item["rejection_reason"] = (
+                    f"gap_second<{INT_BLOCK_MIN_GAP:g}"
+                )
+            elif not passes_int_guards:
+                item["decision"] = "rejected_uncertain"
+                item["rejection_reason"] = (
+                    f"needs primary mean<={INT_BLOCK_MAX_INNER_MEAN:g}/gap>={INT_BLOCK_MIN_GAP:g} "
+                    f"or relaxed mean<={INT_BLOCK_RELAXED_MAX_INNER_MEAN:g}/"
+                    f"gap>={INT_BLOCK_STRONG_GAP:g}/median_gap>={INT_BLOCK_STRONG_GAP_TO_MEDIAN:g}"
+                )
+            else:
+                item["decision"] = "rejected_uncertain"
+                item["rejection_reason"] = "weak_fill_or_median_separation"
+
+        logger.info(
+            f"[integer-column] block={field_block.name} col={block_q_strip_no} "
+            f"best_digit={best['bubble'].field_value} "
+            f"best_inner={best['mean']:.2f} "
+            f"second_inner={(second['mean'] if second else 255):.2f} "
+            f"median_inner={median_mean:.2f} "
+            f"gap_second={second_gap:.2f} gap_median={median_gap:.2f} "
+            f"fill_ratio={best['fill_ratio']:.3f} "
+            f"decision={best['decision']} reason={best['rejection_reason']} "
+            f"passes_primary={passes_primary_guards} "
+            f"passes_relaxed={passes_relaxed_strong_gap} "
+            f"primary_clear={passes_primary_clear_mark} "
+            f"relaxed_clear={passes_relaxed_clear_mark}"
+        )
+        for item in sorted(metrics, key=lambda data: data["index"]):
+            bubble = item["bubble"]
+            logger.info(
+                f"[integer-detect] block={field_block.name} "
+                f"col={block_q_strip_no} digit={bubble.field_value} "
+                f"xywh=({item['x']},{item['y']},{box_w},{box_h}) "
+                f"mean={item['mean']:.2f} fill={item['fill_ratio']:.3f} "
+                f"absolute={item['absolute']} selected={item['selected']} "
+                f"rank={item['rank']} median_gap={item['median_gap']:.2f} "
+                f"second_gap={item['second_gap']:.2f} "
+                f"decision={item['decision']} reason={item['rejection_reason']} "
+                f"INT_BLOCK_MAX_INNER_MEAN={INT_BLOCK_MAX_INNER_MEAN:.2f} "
+                f"INT_BLOCK_MIN_GAP={INT_BLOCK_MIN_GAP:.2f} "
+                f"INT_BLOCK_RELAXED_MAX_INNER_MEAN={INT_BLOCK_RELAXED_MAX_INNER_MEAN:.2f} "
+                f"INT_BLOCK_STRONG_GAP={INT_BLOCK_STRONG_GAP:.2f} "
+                f"INT_BLOCK_STRONG_GAP_TO_MEDIAN={INT_BLOCK_STRONG_GAP_TO_MEDIAN:.2f} "
+                f"passes_int_guards={item['passes_int_guards']}"
+            )
 
         return selected, invalid, metrics
 

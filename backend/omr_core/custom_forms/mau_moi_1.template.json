@@ -13,113 +13,97 @@
   "fieldBlocks": {
     "SoBaoDanh": {
       "origin": [
-        1800,
-        348
+        1797,
+        363
       ],
-      "bubblesGap": 71,
+      "bubblesGap": 70,
       "labelsGap": 51,
       "fieldLabels": [
         "sbd1..6"
       ],
       "bubbleDimensions": [
-        37,
-        52
+        36,
+        51
       ],
       "fieldType": "QTYPE_INT"
     },
     "MaDe": {
       "origin": [
         2168,
-        355
+        354
       ],
-      "bubblesGap": 71,
-      "labelsGap": 57,
+      "bubblesGap": 70,
+      "labelsGap": 56,
       "fieldLabels": [
         "made1..3"
       ],
       "bubbleDimensions": [
-        38,
-        52
+        37,
+        51
       ],
       "fieldType": "QTYPE_INT"
     },
     "OMR_Block_3": {
       "origin": [
-        231,
-        1241
+        228,
+        1243
       ],
-      "bubblesGap": 99,
-      "labelsGap": 61,
+      "bubblesGap": 103,
+      "labelsGap": 60,
       "fieldLabels": [
-        "q21..30"
+        "q1..10"
       ],
       "bubbleDimensions": [
-        69,
+        71,
         44
       ],
       "fieldType": "QTYPE_MCQ4"
     },
     "OMR_Block_4": {
       "origin": [
-        801,
-        1247
+        791,
+        1246
       ],
-      "bubblesGap": 97,
+      "bubblesGap": 104,
       "labelsGap": 61,
       "fieldLabels": [
-        "q31..40"
+        "q11..20"
       ],
       "bubbleDimensions": [
-        67,
+        72,
         44
       ],
       "fieldType": "QTYPE_MCQ4"
     },
-    "OMR_Block_5": {
+    "DungSai1": {
       "origin": [
-        1348,
-        1241
-      ],
-      "bubblesGap": 99,
-      "labelsGap": 60,
-      "fieldLabels": [
-        "q41..50"
-      ],
-      "bubbleDimensions": [
-        69,
-        44
-      ],
-      "fieldType": "QTYPE_MCQ4"
-    },
-    "DungSai": {
-      "origin": [
-        238,
-        2068
+        228,
+        2075
       ],
       "bubblesGap": 106,
-      "labelsGap": 69,
+      "labelsGap": 66,
       "fieldLabels": [
         "ds1..4"
       ],
       "bubbleDimensions": [
         63,
-        47
+        45
       ],
       "fieldType": "QTYPE_TRUE_FALSE"
     },
-    "DungSai2": {
+    "DungSai": {
       "origin": [
-        430,
-        2068
+        433,
+        2078
       ],
-      "bubblesGap": 114,
-      "labelsGap": 69,
+      "bubblesGap": 108,
+      "labelsGap": 66,
       "fieldLabels": [
         "ds5..8"
       ],
       "bubbleDimensions": [
-        68,
-        47
+        64,
+        45
       ],
       "fieldType": "QTYPE_TRUE_FALSE"
     }

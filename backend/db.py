@@ -100,6 +100,17 @@ def init_db():
             );
             """
         )
+        existing_columns = {
+            row["name"]
+            for row in conn.execute("PRAGMA table_info(exams)").fetchall()
+        }
+        migrations = {
+            "lecturer_title": "ALTER TABLE exams ADD COLUMN lecturer_title TEXT",
+            "training_program": "ALTER TABLE exams ADD COLUMN training_program TEXT",
+        }
+        for column, statement in migrations.items():
+            if column not in existing_columns:
+                conn.execute(statement)
 
 
 def row_to_dict(row):
@@ -144,16 +155,27 @@ def save_exam(payload: dict, exam_id: str | None = None):
     exam_id = exam_id or uuid.uuid4().hex
     existing = get_exam(exam_id)
     ts = now_iso()
+    student_count_raw = payload.get("student_count")
+    student_count = None
+    if student_count_raw not in (None, ""):
+        try:
+            student_count = int(student_count_raw)
+        except (TypeError, ValueError):
+            raise ValueError("Sĩ số lớp phải là số nguyên lớn hơn 0")
+        if student_count < 1:
+            raise ValueError("Sĩ số lớp phải là số nguyên lớn hơn 0")
     fields = {
         "name": str(payload.get("name") or payload.get("ten_ky_thi") or "").strip(),
         "subject_name": str(payload.get("subject_name") or "").strip(),
         "subject_code": str(payload.get("subject_code") or "").strip(),
         "semester": str(payload.get("semester") or "").strip(),
         "academic_year": str(payload.get("academic_year") or "").strip(),
+        "lecturer_title": str(payload.get("lecturer_title") or "").strip(),
         "lecturer_name": str(payload.get("lecturer_name") or "").strip(),
         "class_name": str(payload.get("class_name") or "").strip(),
         "faculty": str(payload.get("faculty") or "").strip(),
-        "student_count": int(payload.get("student_count") or 0),
+        "training_program": str(payload.get("training_program") or "").strip(),
+        "student_count": student_count,
         "exam_date": str(payload.get("exam_date") or "").strip(),
         "exam_time": str(payload.get("exam_time") or "").strip(),
         "room": str(payload.get("room") or "").strip(),
@@ -163,7 +185,7 @@ def save_exam(payload: dict, exam_id: str | None = None):
         "updated_at": ts,
     }
     if not fields["name"]:
-        raise ValueError("Tên kỳ thi là bắt buộc")
+        raise ValueError("Vui lòng nhập tên kỳ thi")
     with connect() as conn:
         if existing:
             assignments = ", ".join(f"{key}=?" for key in fields)
@@ -335,6 +357,21 @@ def reset_sheet_correction(job_id: str, row_index: int):
         return sheet["id"]
 
 
+def delete_sheet(sheet_id: str):
+    with connect() as conn:
+        sheet = conn.execute("SELECT * FROM sheets WHERE id=?", (sheet_id,)).fetchone()
+        if not sheet:
+            return None
+        item = row_to_dict(sheet)
+        conn.execute("DELETE FROM manual_corrections WHERE sheet_id=?", (sheet_id,))
+        conn.execute(
+            "DELETE FROM uploaded_files WHERE exam_id=? AND job_id=? AND file_name=?",
+            (item.get("exam_id"), item.get("job_id"), item.get("file_id")),
+        )
+        conn.execute("DELETE FROM sheets WHERE id=?", (sheet_id,))
+        return item
+
+
 def list_jobs(exam_id: str | None = None):
     params = []
     where = ""
@@ -364,9 +401,10 @@ def list_sheets(exam_id: str | None = None):
     with connect() as conn:
         rows = conn.execute(
             f"""
-            SELECT s.*, e.name AS exam_name
+            SELECT s.*, e.name AS exam_name, j.template_type AS template_type
             FROM sheets s
             LEFT JOIN exams e ON e.id=s.exam_id
+            LEFT JOIN jobs j ON j.id=s.job_id
             {where}
             ORDER BY s.created_at DESC, s.row_index ASC
             """,

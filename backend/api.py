@@ -2287,24 +2287,28 @@ def get_paddle_ocr(lang: str):
 
 def get_easy_ocr(lang: str):
     lang = lang or "vi"
-    cache_key = "vi_en" if lang == "vi" else lang
-    if cache_key in EASYOCR_CACHE:
-        return EASYOCR_CACHE[cache_key]
     try:
         import easyocr
     except Exception:
-        EASYOCR_CACHE[cache_key] = None
+        EASYOCR_CACHE["missing"] = None
         return None
 
-    try:
-        langs = ["vi", "en"] if lang == "vi" else [lang]
-        reader = easyocr.Reader(langs, gpu=False, verbose=False)
-        EASYOCR_CACHE[cache_key] = reader
-        return reader
-    except Exception as e:
-        import sys
-        print(f"[EasyOCR init error] {e}", file=sys.stderr)
-        return None
+    requested = (lang or "vi").strip().lower()
+    language_candidates = [["vi", "en"], ["en"]] if requested in {"vi", "vn", "vie"} else [[requested], ["en"]]
+    for langs in language_candidates:
+        cache_key = "_".join(langs)
+        if EASYOCR_CACHE.get(cache_key) is not None:
+            return EASYOCR_CACHE[cache_key]
+        try:
+            reader = easyocr.Reader(langs, gpu=False, verbose=False)
+            EASYOCR_CACHE[cache_key] = reader
+            if langs == ["en"] and requested not in {"en"}:
+                print("[EasyOCR warning] Vietnamese reader failed; using English-only OCR", file=sys.stderr)
+            return reader
+        except Exception as e:
+            print(f"[EasyOCR init error] langs={langs}: {e}", file=sys.stderr)
+            EASYOCR_CACHE[cache_key] = None
+    return None
 
 
 # ── FIX: parse_paddle_result với visited guard + early return tránh duplicate ─
@@ -2450,6 +2454,91 @@ def run_easy_ocr(crop, lang: str = "vi") -> tuple[str, str]:
             import sys
             print(f"[EasyOCR ERROR] {e}", file=sys.stderr)
     return postprocess_vietnamese_ocr(best_text), "easyocr_vi" if not had_error or best_text else "easyocr_error"
+
+
+def parse_easyocr_detail(raw_result) -> tuple[str, float | None, list[dict]]:
+    def jsonable_point(value):
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, (list, tuple)):
+            return [jsonable_point(item) for item in value]
+        return value
+
+    parts = []
+    confidences = []
+    boxes = []
+    for item in raw_result or []:
+        if not isinstance(item, (list, tuple)) or len(item) < 2:
+            continue
+        box = item[0]
+        text = str(item[1] or "").strip()
+        confidence = None
+        if len(item) >= 3:
+            try:
+                confidence = float(item[2])
+            except (TypeError, ValueError):
+                confidence = None
+        if text:
+            parts.append(text)
+        if confidence is not None:
+            confidences.append(confidence)
+        boxes.append({
+            "box": jsonable_point(box),
+            "text": text,
+            "confidence": confidence,
+        })
+    avg_confidence = float(sum(confidences) / len(confidences)) if confidences else None
+    return normalize_ocr_text(" ".join(parts)), avg_confidence, boxes
+
+
+def run_easy_ocr_detailed(crop, lang: str = "vi", fast: bool = False) -> dict:
+    reader = get_easy_ocr(lang)
+    if reader is None:
+        return {
+            "ok": False,
+            "text": "",
+            "engine": "easyocr",
+            "provider": "easyocr_not_installed",
+            "confidence": None,
+            "boxes": [],
+            "error": "ocr_engine_not_installed",
+            "message": "Chưa cài OCR engine",
+        }
+
+    best_text = ""
+    best_score = -100000
+    best_confidence = None
+    best_boxes = []
+    had_error = False
+    variants = prepare_fast_ocr_variants(crop) if fast else prepare_ocr_variants(crop)
+    for variant in variants:
+        try:
+            raw = reader.readtext(variant, detail=1, paragraph=False)
+            text, confidence, boxes = parse_easyocr_detail(raw)
+            score = ocr_text_quality(text) + int((confidence or 0) * 25)
+            if score > best_score:
+                best_text = text
+                best_score = score
+                best_confidence = confidence
+                best_boxes = boxes
+        except Exception as e:
+            had_error = True
+            print(f"[EasyOCR DETAIL ERROR] {e}", file=sys.stderr)
+
+    provider = "easyocr" if not had_error or best_text else "easyocr_error"
+    text = postprocess_vietnamese_ocr(best_text)
+    return {
+        "ok": bool(text),
+        "text": text,
+        "engine": "easyocr",
+        "provider": provider,
+        "confidence": best_confidence,
+        "boxes": best_boxes,
+        "error": None if text else "no_text_detected",
+        "message": "" if text else "Không đọc được text",
+    }
 
 
 def prepare_fast_ocr_variants(crop):
@@ -2781,12 +2870,32 @@ def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SI
 
     if area_type in ("ocr", "open_question"):
         prepared = prepare_ocr_variants(crop)[0]
-        text, provider = run_fast_ocr(crop, area.get("lang", "vi")) if fast else run_best_ocr(crop, area.get("lang", "vi"))
-        text = clean_area_ocr_text(area, text)
+        ocr_result = run_easy_ocr_detailed(crop, area.get("lang", "vi"), fast=fast)
+        if not ocr_result.get("text") and ocr_result.get("provider") == "easyocr_not_installed":
+            text, provider = run_fast_ocr(crop, area.get("lang", "vi")) if fast else run_best_ocr(crop, area.get("lang", "vi"))
+            ocr_result = {
+                "ok": bool(text),
+                "text": text,
+                "engine": "paddleocr" if str(provider).startswith("paddle") else "easyocr",
+                "provider": provider,
+                "confidence": None,
+                "boxes": [],
+                "error": "ocr_engine_not_installed" if provider in {"easyocr_not_installed", "paddleocr_not_installed", "ocr_unavailable"} else None,
+                "message": "Chưa cài OCR engine" if provider in {"easyocr_not_installed", "paddleocr_not_installed", "ocr_unavailable"} else "",
+            }
+        text = clean_area_ocr_text(area, ocr_result.get("text", ""))
+        ocr_result["text"] = text
+        ocr_result["ok"] = bool(text)
         return {
             "key": key,
             "text": text,
-            "provider": provider,
+            "ok": bool(text),
+            "engine": ocr_result.get("engine", "easyocr"),
+            "provider": ocr_result.get("provider", "easyocr"),
+            "confidence": ocr_result.get("confidence"),
+            "boxes": ocr_result.get("boxes", []),
+            "error": ocr_result.get("error"),
+            "message": ocr_result.get("message", ""),
             "crop_image": image_to_base64(prepared),
             "raw_crop_image": image_to_base64(crop),
             "debug": {
@@ -2805,7 +2914,11 @@ def extract_area_value(image_path: Path, area: dict, target_size=DEFAULT_PAGE_SI
         return {
             "key": key,
             "text": qr_text,
+            "ok": bool(qr_text),
+            "engine": provider,
             "provider": provider,
+            "confidence": None,
+            "boxes": [],
             "crop_image": image_to_base64(crop),
             "debug": {
                 "area_key": key,
@@ -2887,10 +3000,126 @@ def ensure_auto_scored_snapshot(job_dir: Path):
         shutil.copy(src, dest)
 
 
-def row_with_checked_image(row: dict) -> dict:
+def row_image_urls(job_id: str, file_id: str) -> dict:
+    safe_job_id = Path(str(job_id or "")).name
+    safe_file_id = Path(str(file_id or "")).name
+    if not safe_job_id or not safe_file_id:
+        return {
+            "original_image_url": "",
+            "checked_image_url": "",
+            "original_image_exists": False,
+            "checked_image_exists": False,
+        }
+
+    original_path = WORK_DIR / safe_job_id / "inputs" / "vju_omr" / safe_file_id
+    checked_path = WORK_DIR / safe_job_id / "outputs" / "CheckedOMRs" / safe_file_id
+    return {
+        "original_image_url": f"/jobs/{safe_job_id}/original-images/{safe_file_id}",
+        "checked_image_url": f"/jobs/{safe_job_id}/images/{safe_file_id}",
+        "original_image_exists": original_path.exists() and original_path.is_file(),
+        "checked_image_exists": checked_path.exists() and checked_path.is_file(),
+        "original_image_path": str(original_path),
+        "checked_image_path": str(checked_path),
+    }
+
+
+INFO_FIELD_LABELS = {
+    "cccd": "CCCD",
+    "sbd": "SBD",
+    "sobaodanh": "SBD",
+    "made": "Mã đề",
+    "ma_de": "Mã đề",
+    "cathi": "Ca thi",
+    "ca_thi": "Ca thi",
+    "mactdt": "Mã CTĐT",
+    "tuchon": "Tự chọn",
+    "tu_chon": "Tự chọn",
+}
+
+
+def info_label_for_block(block_name: str, first_key: str = "") -> str:
+    raw = str(block_name or first_key or "").strip()
+    compact = re.sub(r"[^a-z0-9]+", "", raw.lower())
+    for key, label in INFO_FIELD_LABELS.items():
+        if compact == re.sub(r"[^a-z0-9]+", "", key.lower()) or compact.startswith(re.sub(r"[^a-z0-9]+", "", key.lower())):
+            return label
+    prefix = re.sub(r"\d+$", "", str(first_key or "").strip().lower())
+    if prefix in INFO_FIELD_LABELS:
+        return INFO_FIELD_LABELS[prefix]
+    return raw or prefix or "Thông tin"
+
+
+def template_info_fields(job_dir: Path, answer_sections: dict) -> list[dict]:
+    template = load_json_file(job_dir / "inputs" / "vju_omr" / "template.json", {})
+    answer_keys = {
+        norm_key(str(field))
+        for fields in (answer_sections or {}).values()
+        for field in (fields or [])
+    }
+    info_fields = []
+    for block_name, block in (template.get("fieldBlocks") or {}).items():
+        field_type = str(block.get("fieldType") or "")
+        if field_type != "QTYPE_INT":
+            continue
+        keys = []
+        for label in block.get("fieldLabels") or []:
+            keys.extend(expand_field_label(str(label)))
+        keys = [norm_key(key) for key in keys if norm_key(key)]
+        if not keys or any(key in answer_keys for key in keys):
+            continue
+        info_fields.append({
+            "label": info_label_for_block(block_name, keys[0]),
+            "blockName": block_name,
+            "fieldType": field_type,
+            "keys": keys,
+        })
+    return info_fields
+
+
+def job_template_context(job_id: str) -> dict:
+    safe_job_id = Path(str(job_id or "")).name
+    if not safe_job_id:
+        return {}
+    job_dir = WORK_DIR / safe_job_id
+    job_meta = load_json_file(job_meta_path(job_dir), {})
+    answer_key = load_json_file(job_dir / "answer_key.json", {})
+    answer_sections = answer_key.get("answerSections") or {}
+    return {
+        "templateMode": job_meta.get("template_mode") or job_meta.get("templateMode") or "",
+        "customFormId": job_meta.get("custom_form_id") or job_meta.get("customFormId") or "",
+        "answerSections": answer_sections,
+        "answers": answer_key.get("answers") or {},
+        "scoring": answer_key.get("scoring") or {},
+        "infoFields": template_info_fields(job_dir, answer_sections),
+    }
+
+
+def row_with_checked_image(row: dict, job_id: str | None = None) -> dict:
     response_row = dict(row)
+    if job_id and not response_row.get("job_id"):
+        response_row["job_id"] = job_id
+    response_row.update(row_image_urls(response_row.get("job_id", "") or job_id or "", response_row.get("file_id", "")))
     response_row["checked_image"] = read_image_as_base64(response_row.get("output_path", ""))
     return response_row
+
+
+def remove_file_from_scored_csv(job_id: str, file_id: str) -> bool:
+    safe_job_id = Path(str(job_id or "")).name
+    safe_file_id = Path(str(file_id or "")).name
+    if not safe_job_id or not safe_file_id:
+        return False
+    csv_path = WORK_DIR / safe_job_id / "scored.csv"
+    if not csv_path.exists():
+        return False
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames or []
+        rows = list(reader)
+    kept = [row for row in rows if Path(str(row.get("file_id") or "")).name != safe_file_id]
+    if len(kept) == len(rows):
+        return False
+    write_scored_files(csv_path, fieldnames, kept)
+    return True
 
 
 def load_job_corrections(job_dir: Path) -> dict:
@@ -2989,7 +3218,8 @@ def read_job_payload(job_id: str) -> dict:
     saved_corrections = load_job_corrections(job_dir)
     display_rows = []
     for index, row in enumerate(rows):
-        display_row = row_with_checked_image(row)
+        row["job_id"] = job_id
+        display_row = row_with_checked_image(row, job_id)
         display_row["manual_corrections"] = saved_corrections.get(row.get("file_id", "") or str(index), {})
         display_rows.append(display_row)
     key_data = load_json_file(key_path, {}) if key_path.exists() else {}
@@ -3571,6 +3801,8 @@ async def grade_papers(
             for row in csv.DictReader(f):
                 output_path = row.get("output_path", "")
                 original_path = input_dir / row.get("file_id", "")
+                row["input_path"] = str(original_path)
+                row["output_path"] = output_path
                 if custom_areas:
                     row.update(extract_ocr_and_qr(
                         original_path,
@@ -3688,16 +3920,18 @@ def download_csv(job_id: str):
 
 
 def clean_exam_payload(payload: dict) -> dict:
-    return {
+    cleaned = {
         "name": payload.get("name"),
         "subject_name": payload.get("subject_name"),
         "subject_code": payload.get("subject_code"),
         "semester": payload.get("semester"),
         "academic_year": payload.get("academic_year"),
+        "lecturer_title": payload.get("lecturer_title"),
         "lecturer_name": payload.get("lecturer_name"),
         "student_count": payload.get("student_count"),
         "class_name": payload.get("class_name"),
         "faculty": payload.get("faculty"),
+        "training_program": payload.get("training_program"),
         "exam_date": payload.get("exam_date"),
         "exam_time": payload.get("exam_time"),
         "room": payload.get("room"),
@@ -3705,6 +3939,31 @@ def clean_exam_payload(payload: dict) -> dict:
         "student_list_path": payload.get("student_list_path"),
         "notes": payload.get("notes"),
     }
+    text = {key: str(value or "").strip() for key, value in cleaned.items()}
+    required_messages = [
+        ("name", "Vui lòng nhập tên kỳ thi"),
+        ("subject_name", "Vui lòng nhập tên môn học"),
+        ("subject_code", "Vui lòng nhập mã môn học"),
+        ("semester", "Vui lòng chọn học kỳ"),
+        ("faculty", "Vui lòng chọn khoa/viện"),
+        ("training_program", "Vui lòng chọn chương trình đào tạo"),
+    ]
+    for key, message in required_messages:
+        if not text.get(key):
+            raise ValueError(message)
+    if not re.match(r"^20\d{2}/20\d{2}$", text.get("academic_year", "")):
+        raise ValueError("Năm học phải có dạng 2025/2026")
+    if text.get("student_count"):
+        try:
+            student_count = int(text["student_count"])
+        except ValueError:
+            raise ValueError("Sĩ số lớp phải là số nguyên lớn hơn 0")
+        if student_count < 1 or str(student_count) != text["student_count"]:
+            raise ValueError("Sĩ số lớp phải là số nguyên lớn hơn 0")
+        cleaned["student_count"] = student_count
+    else:
+        cleaned["student_count"] = ""
+    return cleaned
 
 
 @app.get("/api/exams")
@@ -3757,7 +4016,46 @@ def api_exam_summary(exam_id: str):
 def api_exam_sheets(exam_id: str):
     if not db_service.get_exam(exam_id):
         raise HTTPException(404, "Không tìm thấy kỳ thi")
-    return {"sheets": db_service.list_sheets(exam_id)}
+    sheets = []
+    for sheet in db_service.list_sheets(exam_id):
+        urls = row_image_urls(sheet.get("job_id", ""), sheet.get("file_id", ""))
+        template_context = job_template_context(sheet.get("job_id", ""))
+        sheet.update({
+            "original_image_url": urls["original_image_url"],
+            "checked_image_url": urls["checked_image_url"],
+            **template_context,
+        })
+        for result_key in ("auto_result", "corrected_result"):
+            result_obj = sheet.get(result_key)
+            if result_key == "corrected_result" and not result_obj:
+                continue
+            if isinstance(result_obj, dict):
+                result_obj.setdefault("file_id", sheet.get("file_id", ""))
+                result_obj.setdefault("row_index", sheet.get("row_index", 0))
+                result_obj.setdefault("exam_id", sheet.get("exam_id", ""))
+                result_obj.setdefault("job_id", sheet.get("job_id", ""))
+                result_obj.setdefault("__sheet_id", sheet.get("id", ""))
+                result_obj.setdefault("templateMode", template_context.get("templateMode", ""))
+                result_obj.setdefault("customFormId", template_context.get("customFormId", ""))
+                result_obj.setdefault("answerSections", template_context.get("answerSections", {}))
+                result_obj.setdefault("answers", template_context.get("answers", {}))
+                result_obj.setdefault("scoring", template_context.get("scoring", {}))
+                result_obj.setdefault("infoFields", template_context.get("infoFields", []))
+                result_obj.setdefault("original_image_url", urls["original_image_url"])
+                result_obj.setdefault("checked_image_url", urls["checked_image_url"])
+        print(
+            "[image-url-map]",
+            f"job_id={sheet.get('job_id')}",
+            f"file_id={sheet.get('file_id')}",
+            f"original_image_url={urls['original_image_url']}",
+            f"checked_image_url={urls['checked_image_url']}",
+            f"original_exists={urls['original_image_exists']}",
+            f"checked_exists={urls['checked_image_exists']}",
+            f"original_path={urls['original_image_path']}",
+            f"checked_path={urls['checked_image_path']}",
+        )
+        sheets.append(sheet)
+    return {"sheets": sheets}
 
 
 @app.get("/api/exams/{exam_id}/jobs")
@@ -3782,7 +4080,46 @@ def api_sheet(sheet_id: str):
     sheet = db_service.get_sheet(sheet_id)
     if not sheet:
         raise HTTPException(404, "Không tìm thấy phiếu")
+    urls = row_image_urls(sheet.get("job_id", ""), sheet.get("file_id", ""))
+    template_context = job_template_context(sheet.get("job_id", ""))
+    sheet.update({
+        "original_image_url": urls["original_image_url"],
+        "checked_image_url": urls["checked_image_url"],
+        **template_context,
+    })
+    for result_key in ("auto_result", "corrected_result"):
+        result_obj = sheet.get(result_key)
+        if result_key == "corrected_result" and not result_obj:
+            continue
+        if isinstance(result_obj, dict):
+            result_obj.setdefault("file_id", sheet.get("file_id", ""))
+            result_obj.setdefault("row_index", sheet.get("row_index", 0))
+            result_obj.setdefault("exam_id", sheet.get("exam_id", ""))
+            result_obj.setdefault("job_id", sheet.get("job_id", ""))
+            result_obj.setdefault("__sheet_id", sheet.get("id", ""))
+            result_obj.setdefault("templateMode", template_context.get("templateMode", ""))
+            result_obj.setdefault("customFormId", template_context.get("customFormId", ""))
+            result_obj.setdefault("answerSections", template_context.get("answerSections", {}))
+            result_obj.setdefault("answers", template_context.get("answers", {}))
+            result_obj.setdefault("scoring", template_context.get("scoring", {}))
+            result_obj.setdefault("infoFields", template_context.get("infoFields", []))
+            result_obj.setdefault("original_image_url", urls["original_image_url"])
+            result_obj.setdefault("checked_image_url", urls["checked_image_url"])
     return {"sheet": sheet}
+
+
+@app.delete("/api/sheets/{sheet_id}")
+def api_delete_sheet(sheet_id: str):
+    sheet = db_service.delete_sheet(sheet_id)
+    if not sheet:
+        raise HTTPException(404, "Không tìm thấy phiếu")
+    csv_updated = remove_file_from_scored_csv(sheet.get("job_id", ""), sheet.get("file_id", ""))
+    return {
+        "status": "ok",
+        "deleted": sheet.get("file_id", ""),
+        "sheet_id": sheet_id,
+        "csv_updated": csv_updated,
+    }
 
 
 @app.get("/jobs")
@@ -3837,6 +4174,7 @@ def get_job_image(job_id: str, image_name: str):
         raise HTTPException(400, "Tên ảnh không hợp lệ")
     image_path = WORK_DIR / job_id / "outputs" / "CheckedOMRs" / image_name
     if not image_path.exists() or not image_path.is_file():
+        print(f"[checked-image-missing] job_id={job_id} image_name={image_name} expected_path={image_path}")
         raise HTTPException(404, "Không tìm thấy ảnh visual check")
     media_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
     return FileResponse(str(image_path), media_type=media_type, filename=image_path.name)
@@ -3848,6 +4186,7 @@ def get_job_original_image(job_id: str, image_name: str):
         raise HTTPException(400, "Tên ảnh không hợp lệ")
     image_path = WORK_DIR / job_id / "inputs" / "vju_omr" / image_name
     if not image_path.exists() or not image_path.is_file():
+        print(f"[original-image-missing] job_id={job_id} image_name={image_name} expected_path={image_path}")
         raise HTTPException(404, "Không tìm thấy ảnh gốc")
     media_type = "image/png" if image_path.suffix.lower() == ".png" else "image/jpeg"
     return FileResponse(str(image_path), media_type=media_type, filename=image_path.name)
@@ -3964,7 +4303,7 @@ def update_scored_row(job_id: str, row_index: int, payload: dict = Body(...)):
     meta["updated_at"] = now_iso()
     save_json_file(job_meta_path(job_dir), meta)
 
-    response_row = row_with_checked_image(updated)
+    response_row = row_with_checked_image(updated, job_id)
     response_row["manual_corrections"] = saved_corrections.get(file_id or str(row_index), {})
     return {
         "status": "ok",
@@ -4005,7 +4344,7 @@ def reset_scored_row(job_id: str, row_index: int):
 
     return {
         "status": "ok",
-        "row": {**row_with_checked_image(rows[row_index]), "manual_corrections": {}},
+        "row": {**row_with_checked_image(rows[row_index], job_id), "manual_corrections": {}},
         "count": len(rows),
     }
 
@@ -4478,6 +4817,73 @@ async def test_ocr_area(
             tmp_path.unlink()
         except OSError:
             pass
+
+
+async def read_ocr_region_impl(
+    image: UploadFile,
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    page_width: int,
+    page_height: int,
+    lang: str,
+):
+    area_data = {
+        "key": "ocr_region",
+        "label": "OCR Region",
+        "type": "ocr",
+        "box": [x1, y1, x2, y2],
+        "lang": lang or "vi",
+    }
+    target_size = get_target_size({"target_width": page_width, "target_height": page_height})
+    tmp_path = write_upload_to_image_temp(await image.read(), image.filename)
+    try:
+        result = extract_area_value(tmp_path, area_data, target_size, fast=True)
+        return {
+            "ok": bool(result.get("ok")),
+            "text": result.get("text", ""),
+            "engine": result.get("engine", "easyocr"),
+            "confidence": result.get("confidence"),
+            "boxes": result.get("boxes", []),
+            "error": result.get("error"),
+            "message": result.get("message", ""),
+            "provider": result.get("provider"),
+            "debug": result.get("debug", {}),
+        }
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+
+@app.post("/api/ocr/read-region")
+async def read_ocr_region_api(
+    image: UploadFile = File(...),
+    x1: int = Form(...),
+    y1: int = Form(...),
+    x2: int = Form(...),
+    y2: int = Form(...),
+    page_width: int = Form(1000),
+    page_height: int = Form(1414),
+    lang: str = Form("vi"),
+):
+    return await read_ocr_region_impl(image, x1, y1, x2, y2, page_width, page_height, lang)
+
+
+@app.post("/ocr/read-region")
+async def read_ocr_region(
+    image: UploadFile = File(...),
+    x1: int = Form(...),
+    y1: int = Form(...),
+    x2: int = Form(...),
+    y2: int = Form(...),
+    page_width: int = Form(1000),
+    page_height: int = Form(1414),
+    lang: str = Form("vi"),
+):
+    return await read_ocr_region_impl(image, x1, y1, x2, y2, page_width, page_height, lang)
 
 
 @app.post("/ocr-extract")
