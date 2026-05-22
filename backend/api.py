@@ -218,6 +218,21 @@ def exam_belongs_to_user(exam: dict, user: dict) -> bool:
     return exam.get("owner_id") == user["id"]
 
 
+def db_exam_or_404(exam_id: str, user: dict) -> dict:
+    exam = db_service.get_exam(exam_id, user["id"])
+    if not exam:
+        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    return exam
+
+
+def workdir_job_belongs_to_user(job_id: str, user: dict) -> bool:
+    safe_job_id = Path(str(job_id or "")).name
+    if not safe_job_id:
+        return False
+    meta = load_json_file(job_meta_path(WORK_DIR / safe_job_id), {})
+    return meta.get("user_id") == user["id"]
+
+
 @app.post("/auth/register")
 def auth_register(payload: dict = Body(...)):
     email = validate_email(payload.get("email"))
@@ -3155,7 +3170,7 @@ def load_known_upload_hashes() -> dict:
     return known
 
 
-def remove_existing_upload_hash_records(file_hash: str):
+def remove_existing_upload_hash_records(file_hash: str, user_id: str | None = None):
     def matches_upload_name(file_id: str, upload_names: set[str]) -> bool:
         if file_id in upload_names:
             return True
@@ -3168,6 +3183,8 @@ def remove_existing_upload_hash_records(file_hash: str):
     for hash_path in WORK_DIR.glob("*/upload_hashes.json"):
         job_dir = hash_path.parent
         data = load_json_file(hash_path, {})
+        if user_id and data.get("user_id") != user_id:
+            continue
         files = data.get("files") or []
         matched = [item for item in files if str(item.get("sha256") or "") == file_hash]
         if not matched:
@@ -3249,12 +3266,12 @@ async def grade_papers(
     exam_id: str = Form(""),
     debug: bool = Form(False),
     force_regrade: bool = Form(False),
+    user: dict = Depends(get_current_user),
 ):
     exam_id = str(exam_id or "").strip()
     if not exam_id:
         raise HTTPException(400, "Vui lòng chọn kỳ thi trước khi chấm")
-    if not db_service.get_exam(exam_id):
-        raise HTTPException(404, "Không tìm thấy kỳ thi")
+    db_exam_or_404(exam_id, user)
 
     job_id  = uuid.uuid4().hex[:8]
     job_dir = WORK_DIR / job_id
@@ -3283,7 +3300,7 @@ async def grade_papers(
                 })
                 continue
             seen_upload_hashes[file_hash] = filename
-            existing_for_exam = db_service.find_uploaded_by_hash(exam_id, file_hash)
+            existing_for_exam = db_service.find_uploaded_by_hash(exam_id, file_hash, user["id"])
             if existing_for_exam:
                 duplicate = existing_for_exam[0]
                 already_graded.append({
@@ -3310,8 +3327,8 @@ async def grade_papers(
 
         if force_regrade:
             for item in already_graded:
-                db_service.remove_uploaded_hash_for_exam(exam_id, item["sha256"])
-                remove_existing_upload_hash_records(item["sha256"])
+                db_service.remove_uploaded_hash_for_exam(exam_id, item["sha256"], user["id"])
+                remove_existing_upload_hash_records(item["sha256"], user_id=user["id"])
 
         for img, data, file_hash, filename in pending_uploads:
             saved_inputs.extend(save_upload_as_images(img, input_dir, data=data))
@@ -3329,6 +3346,7 @@ async def grade_papers(
                 },
             )
         save_json_file(job_dir / "upload_hashes.json", {
+            "user_id": user["id"],
             "created_at": now_iso(),
             "files": [{"name": name, "sha256": sha} for sha, name in seen_upload_hashes.items()],
             "duplicate_in_batch": duplicate_in_batch,
@@ -3825,13 +3843,15 @@ async def grade_papers(
                 template_type=template_mode,
                 total_files=len(rows),
                 workdir=str(job_dir),
+                user_id=user["id"],
             )
             for _, data, file_hash, filename in pending_uploads:
-                db_service.store_uploaded_file(exam_id, job_id, filename, len(data), file_hash)
+                db_service.store_uploaded_file(exam_id, job_id, filename, len(data), file_hash, user["id"])
             for idx, row in enumerate(persisted_rows):
-                db_service.store_sheet(exam_id=exam_id, job_id=job_id, row_index=idx, row=row)
+                db_service.store_sheet(exam_id=exam_id, job_id=job_id, row_index=idx, row=row, user_id=user["id"])
             save_json_file(job_meta_path(job_dir), {
                 "id": job_id,
+                "user_id": user["id"],
                 "created_at": now_iso(),
                 "updated_at": now_iso(),
                 "status": "completed",
@@ -3967,57 +3987,52 @@ def clean_exam_payload(payload: dict) -> dict:
 
 
 @app.get("/api/exams")
-def api_list_exams():
-    return {"exams": db_service.list_exams()}
+def api_list_exams(user: dict = Depends(get_current_user)):
+    return {"exams": db_service.list_exams(user["id"])}
 
 
 @app.post("/api/exams")
-def api_create_exam(payload: dict = Body(...)):
+def api_create_exam(payload: dict = Body(...), user: dict = Depends(get_current_user)):
     try:
-        exam = db_service.save_exam(clean_exam_payload(payload))
+        exam = db_service.save_exam(clean_exam_payload(payload), user_id=user["id"])
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"exam": exam}
 
 
 @app.get("/api/exams/{exam_id}")
-def api_get_exam(exam_id: str):
-    exam = db_service.get_exam(exam_id)
-    if not exam:
-        raise HTTPException(404, "Không tìm thấy kỳ thi")
-    return {"exam": exam}
+def api_get_exam(exam_id: str, user: dict = Depends(get_current_user)):
+    return {"exam": db_exam_or_404(exam_id, user)}
 
 
 @app.patch("/api/exams/{exam_id}")
-def api_update_exam(exam_id: str, payload: dict = Body(...)):
-    if not db_service.get_exam(exam_id):
-        raise HTTPException(404, "Không tìm thấy kỳ thi")
+def api_update_exam(exam_id: str, payload: dict = Body(...), user: dict = Depends(get_current_user)):
+    db_exam_or_404(exam_id, user)
     try:
-        exam = db_service.save_exam(clean_exam_payload(payload), exam_id=exam_id)
+        exam = db_service.save_exam(clean_exam_payload(payload), exam_id=exam_id, user_id=user["id"])
     except ValueError as exc:
         raise HTTPException(400, str(exc))
     return {"exam": exam}
 
 
 @app.delete("/api/exams/{exam_id}")
-def api_delete_exam(exam_id: str):
-    db_service.delete_exam(exam_id)
+def api_delete_exam(exam_id: str, user: dict = Depends(get_current_user)):
+    db_exam_or_404(exam_id, user)
+    db_service.delete_exam(exam_id, user["id"])
     return {"status": "ok"}
 
 
 @app.get("/api/exams/{exam_id}/summary")
-def api_exam_summary(exam_id: str):
-    if not db_service.get_exam(exam_id):
-        raise HTTPException(404, "Không tìm thấy kỳ thi")
-    return {"summary": db_service.exam_summary(exam_id)}
+def api_exam_summary(exam_id: str, user: dict = Depends(get_current_user)):
+    db_exam_or_404(exam_id, user)
+    return {"summary": db_service.exam_summary(exam_id, user["id"])}
 
 
 @app.get("/api/exams/{exam_id}/sheets")
-def api_exam_sheets(exam_id: str):
-    if not db_service.get_exam(exam_id):
-        raise HTTPException(404, "Không tìm thấy kỳ thi")
+def api_exam_sheets(exam_id: str, user: dict = Depends(get_current_user)):
+    db_exam_or_404(exam_id, user)
     sheets = []
-    for sheet in db_service.list_sheets(exam_id):
+    for sheet in db_service.list_sheets(exam_id, user["id"]):
         urls = row_image_urls(sheet.get("job_id", ""), sheet.get("file_id", ""))
         template_context = job_template_context(sheet.get("job_id", ""))
         sheet.update({
@@ -4059,25 +4074,26 @@ def api_exam_sheets(exam_id: str):
 
 
 @app.get("/api/exams/{exam_id}/jobs")
-def api_exam_jobs(exam_id: str):
-    if not db_service.get_exam(exam_id):
-        raise HTTPException(404, "Không tìm thấy kỳ thi")
-    return {"jobs": db_service.list_jobs(exam_id)}
+def api_exam_jobs(exam_id: str, user: dict = Depends(get_current_user)):
+    db_exam_or_404(exam_id, user)
+    return {"jobs": db_service.list_jobs(exam_id, user["id"])}
 
 
 @app.get("/api/jobs")
-def api_jobs(exam_id: str = ""):
-    return {"jobs": db_service.list_jobs(exam_id or None)}
+def api_jobs(exam_id: str = "", user: dict = Depends(get_current_user)):
+    return {"jobs": db_service.list_jobs(exam_id or None, user["id"])}
 
 
 @app.get("/api/jobs/{job_id}")
-def api_job(job_id: str):
+def api_job(job_id: str, user: dict = Depends(get_current_user)):
+    if not workdir_job_belongs_to_user(job_id, user):
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
     return get_job(job_id)
 
 
 @app.get("/api/sheets/{sheet_id}")
-def api_sheet(sheet_id: str):
-    sheet = db_service.get_sheet(sheet_id)
+def api_sheet(sheet_id: str, user: dict = Depends(get_current_user)):
+    sheet = db_service.get_sheet(sheet_id, user["id"])
     if not sheet:
         raise HTTPException(404, "Không tìm thấy phiếu")
     urls = row_image_urls(sheet.get("job_id", ""), sheet.get("file_id", ""))
@@ -4109,8 +4125,8 @@ def api_sheet(sheet_id: str):
 
 
 @app.delete("/api/sheets/{sheet_id}")
-def api_delete_sheet(sheet_id: str):
-    sheet = db_service.delete_sheet(sheet_id)
+def api_delete_sheet(sheet_id: str, user: dict = Depends(get_current_user)):
+    sheet = db_service.delete_sheet(sheet_id, user["id"])
     if not sheet:
         raise HTTPException(404, "Không tìm thấy phiếu")
     csv_updated = remove_file_from_scored_csv(sheet.get("job_id", ""), sheet.get("file_id", ""))
@@ -4123,7 +4139,7 @@ def api_delete_sheet(sheet_id: str):
 
 
 @app.get("/jobs")
-def list_jobs():
+def list_jobs(user: dict = Depends(get_current_user)):
     jobs = []
     for job_dir in sorted(WORK_DIR.iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
         if not job_dir.is_dir():
@@ -4133,6 +4149,8 @@ def list_jobs():
             continue
         _, rows = read_csv_dicts(csv_path)
         meta = load_json_file(job_meta_path(job_dir), {})
+        if meta.get("user_id") != user["id"]:
+            continue
         jobs.append({
             "id": job_dir.name,
             "job_id": job_dir.name,
@@ -4148,7 +4166,9 @@ def list_jobs():
 
 
 @app.get("/jobs/{job_id}")
-def get_job(job_id: str):
+def get_job(job_id: str, user: dict = Depends(get_current_user)):
+    if not workdir_job_belongs_to_user(job_id, user):
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
     return read_job_payload(job_id)
 
 
@@ -4233,7 +4253,9 @@ def get_debug_file(job_id: str, filename: str):
 
 
 @app.delete("/jobs/{job_id}/rows/{row_index}")
-def delete_scored_row(job_id: str, row_index: int):
+def delete_scored_row(job_id: str, row_index: int, user: dict = Depends(get_current_user)):
+    if not workdir_job_belongs_to_user(job_id, user):
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
     csv_path = WORK_DIR / job_id / "scored.csv"
     if not csv_path.exists():
         raise HTTPException(404, "Không tìm thấy kết quả chấm")
@@ -4257,7 +4279,9 @@ def delete_scored_row(job_id: str, row_index: int):
 
 
 @app.patch("/jobs/{job_id}/rows/{row_index}")
-def update_scored_row(job_id: str, row_index: int, payload: dict = Body(...)):
+def update_scored_row(job_id: str, row_index: int, payload: dict = Body(...), user: dict = Depends(get_current_user)):
+    if not workdir_job_belongs_to_user(job_id, user):
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
     job_dir = WORK_DIR / job_id
     csv_path = job_dir / "scored.csv"
     key_path = job_dir / "answer_key.json"
@@ -4298,7 +4322,7 @@ def update_scored_row(job_id: str, row_index: int, payload: dict = Body(...)):
         if key in fieldnames
     }
     save_job_corrections(job_dir, saved_corrections)
-    db_service.update_sheet_correction(job_id, row_index, updated, saved_corrections.get(file_id or str(row_index), {}))
+    db_service.update_sheet_correction(job_id, row_index, updated, saved_corrections.get(file_id or str(row_index), {}), user["id"])
     meta = load_json_file(job_meta_path(job_dir), {})
     meta["updated_at"] = now_iso()
     save_json_file(job_meta_path(job_dir), meta)
@@ -4313,7 +4337,9 @@ def update_scored_row(job_id: str, row_index: int, payload: dict = Body(...)):
 
 
 @app.post("/jobs/{job_id}/rows/{row_index}/reset")
-def reset_scored_row(job_id: str, row_index: int):
+def reset_scored_row(job_id: str, row_index: int, user: dict = Depends(get_current_user)):
+    if not workdir_job_belongs_to_user(job_id, user):
+        raise HTTPException(404, "Không tìm thấy kết quả chấm")
     job_dir = WORK_DIR / job_id
     csv_path = job_dir / "scored.csv"
     if not csv_path.exists():
@@ -4337,7 +4363,7 @@ def reset_scored_row(job_id: str, row_index: int):
     saved_corrections = load_job_corrections(job_dir)
     saved_corrections.pop(file_id or str(row_index), None)
     save_job_corrections(job_dir, saved_corrections)
-    db_service.reset_sheet_correction(job_id, row_index)
+    db_service.reset_sheet_correction(job_id, row_index, user["id"])
     meta = load_json_file(job_meta_path(job_dir), {})
     meta["updated_at"] = now_iso()
     save_json_file(job_meta_path(job_dir), meta)

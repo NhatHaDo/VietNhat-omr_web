@@ -3869,7 +3869,7 @@ export default function App() {
   const [detailRow, setDetailRow] = useState(null);
   const [visualImages, setVisualImages] = useState(null);
   const [exams, setExams] = useState([]);
-  const [selectedExamId, setSelectedExamId] = useState(() => localStorage.getItem("vju_selected_exam_id") || "");
+  const [selectedExamId, setSelectedExamId] = useState("");
   const [selectedResultExamId, setSelectedResultExamId] = useState("");
   const [templateMode, setTemplateMode] = useState("vju");
   const [customForms, setCustomForms] = useState([]);
@@ -3884,6 +3884,11 @@ export default function App() {
   const [alreadyGradedPrompt, setAlreadyGradedPrompt] = useState(null);
   const [restoringJobs, setRestoringJobs] = useState(false);
   const importRef = useRef();
+  const userId = auth?.user?.id || "";
+  const userStorageKey = useCallback((key) => userId ? `${key}_${userId}` : key, [userId]);
+  const authHeaders = useMemo(() => (
+    auth?.accessToken ? { Authorization: `Bearer ${auth.accessToken}` } : {}
+  ), [auth?.accessToken]);
 
   const handleAuth = data => {
     const nextAuth = {
@@ -3892,6 +3897,15 @@ export default function App() {
       user: data.user,
     };
     localStorage.setItem("vju_auth", JSON.stringify(nextAuth));
+    setImages([]);
+    setResult(null);
+    setDetailRow(null);
+    setVisualImages(null);
+    setExams([]);
+    setSelectedExamId("");
+    setSelectedResultExamId("");
+    setDuplicateWarnings([]);
+    setAlreadyGradedPrompt(null);
     setAuth(nextAuth);
     setTab("upload");
   };
@@ -3899,6 +3913,15 @@ export default function App() {
   const logout = async () => {
     const refreshToken = auth?.refreshToken;
     localStorage.removeItem("vju_auth");
+    setImages([]);
+    setResult(null);
+    setDetailRow(null);
+    setVisualImages(null);
+    setExams([]);
+    setSelectedExamId("");
+    setSelectedResultExamId("");
+    setDuplicateWarnings([]);
+    setAlreadyGradedPrompt(null);
     setAuth(null);
     if (refreshToken) {
       fetch(`${API}/auth/logout`, {
@@ -3921,27 +3944,32 @@ export default function App() {
   }, [customFormId]);
 
   const loadExams = useCallback(async () => {
+    if (!auth?.accessToken || !userId) {
+      setExams([]);
+      setSelectedExamId("");
+      return;
+    }
     try {
-      const res = await fetch(`${API}/api/exams`);
+      const res = await fetch(`${API}/api/exams`, { headers: authHeaders });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Không tải được kỳ thi");
       const nextExams = data.exams || [];
       setExams(nextExams);
       setSelectedExamId(prev => {
         if (prev && nextExams.some(exam => exam.id === prev)) return prev;
-        const saved = localStorage.getItem("vju_selected_exam_id");
+        const saved = localStorage.getItem(userStorageKey("vju_selected_exam_id"));
         if (saved && nextExams.some(exam => exam.id === saved)) return saved;
         return nextExams[0]?.id || "";
       });
     } catch {
       setExams([]);
     }
-  }, []);
+  }, [auth?.accessToken, authHeaders, userId, userStorageKey]);
 
   useEffect(() => {
     loadCustomForms();
-    loadExams();
-  }, [loadCustomForms, loadExams]);
+    if (auth?.accessToken) loadExams();
+  }, [auth?.accessToken, loadCustomForms, loadExams]);
 
   useEffect(() => {
     if (!auth || result || images.length || restoringJobs) return;
@@ -3949,16 +3977,16 @@ export default function App() {
     const restoreLatestJob = async () => {
       setRestoringJobs(true);
       try {
-        const listRes = await fetch(`${API}/jobs`);
+        const listRes = await fetch(`${API}/jobs`, { headers: authHeaders });
         const listData = await listRes.json().catch(() => ({}));
         if (!listRes.ok) return;
         const persistedJobs = listData.jobs || [];
-        const lastJobId = localStorage.getItem("vju_last_job_id") || "";
+        const lastJobId = localStorage.getItem(userStorageKey("vju_last_job_id")) || "";
         const latest = persistedJobs.find(job => (job.job_id || job.id) === lastJobId) || persistedJobs[0];
         if (!latest?.job_id && !latest?.id) return;
 
         const jobId = latest.job_id || latest.id;
-        const jobRes = await fetch(`${API}/jobs/${jobId}`);
+        const jobRes = await fetch(`${API}/jobs/${jobId}`, { headers: authHeaders });
         const data = await jobRes.json().catch(() => ({}));
         if (!jobRes.ok || cancelled || !data.rows?.length) return;
 
@@ -3975,7 +4003,7 @@ export default function App() {
         if (data.scoring) setScoring(data.scoring);
         setTemplateMode(restoredTemplateMode);
         if (data.exam_id) selectExam(data.exam_id);
-        localStorage.setItem("vju_last_job_id", data.job_id);
+        localStorage.setItem(userStorageKey("vju_last_job_id"), data.job_id);
       } catch {
         // Không chặn người dùng nếu không có job cũ hoặc backend chưa sẵn sàng.
       } finally {
@@ -3984,7 +4012,7 @@ export default function App() {
     };
     restoreLatestJob();
     return () => { cancelled = true; };
-  }, [auth, result, images.length, restoringJobs, scoring]);
+  }, [auth, authHeaders, result, images.length, restoringJobs, scoring, userStorageKey]);
 
   const fetchCustomTemplate = useCallback((formId) => {
     if (!formId || formId === "default") {
@@ -4024,14 +4052,15 @@ export default function App() {
   const selectedResultExam = exams.find(exam => exam.id === selectedResultExamId) || null;
   const selectExam = (examId) => {
     setSelectedExamId(examId);
-    if (examId) localStorage.setItem("vju_selected_exam_id", examId);
-    else localStorage.removeItem("vju_selected_exam_id");
+    const key = userStorageKey("vju_selected_exam_id");
+    if (examId) localStorage.setItem(key, examId);
+    else localStorage.removeItem(key);
   };
 
   const createExam = async (payload) => {
     const res = await fetch(`${API}/api/exams`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders },
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
@@ -4044,7 +4073,7 @@ export default function App() {
   const updateExam = async (examId, payload) => {
     const res = await fetch(`${API}/api/exams/${examId}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders },
       body: JSON.stringify(payload),
     });
     const data = await res.json().catch(() => ({}));
@@ -4054,7 +4083,7 @@ export default function App() {
   };
 
   const deleteExam = async (examId) => {
-    const res = await fetch(`${API}/api/exams/${examId}`, { method: "DELETE" });
+    const res = await fetch(`${API}/api/exams/${examId}`, { method: "DELETE", headers: authHeaders });
     if (!res.ok) { setError("Không xoá được kỳ thi"); return; }
     if (selectedExamId === examId) selectExam("");
     if (selectedResultExamId === examId) {
@@ -4124,7 +4153,7 @@ export default function App() {
   const loadExamResult = useCallback(async (examId) => {
     if (!examId) return;
     try {
-      const res = await fetch(`${API}/api/exams/${examId}/sheets`);
+      const res = await fetch(`${API}/api/exams/${examId}/sheets`, { headers: authHeaders });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Không tải được kết quả kỳ thi");
       const exam = exams.find(item => item.id === examId);
@@ -4174,7 +4203,7 @@ export default function App() {
     } catch (e) {
       setError(e.message);
     }
-  }, [answerSections, exams, scoring]);
+  }, [answerSections, authHeaders, exams, scoring]);
 
   const rowFromSheet = useCallback((sheet) => {
     const base = hasUsableResultData(sheet.corrected_result)
@@ -4208,7 +4237,7 @@ export default function App() {
       return;
     }
     try {
-      const res = await fetch(`${API}/api/sheets/${encodeURIComponent(row.__sheet_id)}`);
+      const res = await fetch(`${API}/api/sheets/${encodeURIComponent(row.__sheet_id)}`, { headers: authHeaders });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.detail || "Không tải được chi tiết phiếu");
       setDetailRow(rowFromSheet(data.sheet));
@@ -4216,7 +4245,7 @@ export default function App() {
       setError(e.message);
       setDetailRow(row);
     }
-  }, [rowFromSheet]);
+  }, [authHeaders, rowFromSheet]);
 
   useEffect(() => {
     if (tab === "result" && selectedResultExamId) loadExamResult(selectedResultExamId);
@@ -4303,7 +4332,7 @@ export default function App() {
       fd.append("exam_id", selectedExamId);
       fd.append("force_regrade", forceRegrade ? "true" : "false");
       console.log("[submit] templateMode:", templateMode, "customFormId:", customFormId);
-      const res = await fetch(`${API}/grade`, { method: "POST", body: fd });
+      const res = await fetch(`${API}/grade`, { method: "POST", headers: authHeaders, body: fd });
       const data = await res.json();
       if (res.status === 409 && data.status === "already_graded") {
         setAlreadyGradedPrompt({
@@ -4333,7 +4362,7 @@ export default function App() {
         examName: selectedExam?.name || "",
       });
       setSelectedResultExamId(data.exam_id || selectedExamId);
-      localStorage.setItem("vju_last_job_id", data.job_id);
+      localStorage.setItem(userStorageKey("vju_last_job_id"), data.job_id);
       setTab("result");
     } catch (e) { setError(e.message); }
     finally { setLoading(false); }
@@ -4468,7 +4497,7 @@ export default function App() {
       const failures = [];
       for (let i = 0; i < result.rows.length; i += 1) {
         const row = result.rows[i];
-        const res = await fetch(deleteUrlForResultRow(row, i), { method: "DELETE" });
+        const res = await fetch(deleteUrlForResultRow(row, i), { method: "DELETE", headers: authHeaders });
         const data = await res.json().catch(() => ({}));
         if (!res.ok) failures.push(data.detail || row.file_id || `Dòng ${i + 1}`);
       }
@@ -4490,7 +4519,7 @@ export default function App() {
 
     const res = await fetch(`${API}/jobs/${result.job_id}/rows/${rowIndex}`, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...authHeaders },
       body: JSON.stringify({ corrections }),
     });
     const data = await res.json().catch(() => ({}));
@@ -4515,7 +4544,7 @@ export default function App() {
 
   const resetResultCorrections = async (rowIndex) => {
     if (!result) return null;
-    const res = await fetch(`${API}/jobs/${result.job_id}/rows/${rowIndex}/reset`, { method: "POST" });
+    const res = await fetch(`${API}/jobs/${result.job_id}/rows/${rowIndex}/reset`, { method: "POST", headers: authHeaders });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
       const message = data.detail || "Không reset được sửa đổi";
@@ -4539,7 +4568,7 @@ export default function App() {
   const loadVisualImages = async () => {
     if (!result?.job_id) return;
     try {
-      const res = await fetch(`${API}/jobs/${result.job_id}/images`);
+      const res = await fetch(`${API}/jobs/${result.job_id}/images`, { headers: authHeaders });
       const data = await res.json();
       if (!res.ok) throw new Error(data.detail || "Không tải được ảnh visual check");
       setVisualImages(data.images || []);

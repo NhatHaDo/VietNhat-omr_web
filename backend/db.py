@@ -105,12 +105,20 @@ def init_db():
             for row in conn.execute("PRAGMA table_info(exams)").fetchall()
         }
         migrations = {
+            "user_id": "ALTER TABLE exams ADD COLUMN user_id TEXT",
             "lecturer_title": "ALTER TABLE exams ADD COLUMN lecturer_title TEXT",
             "training_program": "ALTER TABLE exams ADD COLUMN training_program TEXT",
         }
         for column, statement in migrations.items():
             if column not in existing_columns:
                 conn.execute(statement)
+        for table in ("jobs", "sheets", "manual_corrections", "uploaded_files"):
+            existing = {
+                row["name"]
+                for row in conn.execute(f"PRAGMA table_info({table})").fetchall()
+            }
+            if "user_id" not in existing:
+                conn.execute(f"ALTER TABLE {table} ADD COLUMN user_id TEXT")
 
 
 def row_to_dict(row):
@@ -130,30 +138,37 @@ def json_loads(text, default=None):
         return {} if default is None else default
 
 
-def list_exams():
+def list_exams(user_id: str | None = None):
+    if not user_id:
+        return []
     with connect() as conn:
         rows = conn.execute(
             """
             SELECT e.*,
                    COALESCE(COUNT(s.id), 0) AS graded_count
             FROM exams e
-            LEFT JOIN sheets s ON s.exam_id = e.id
+            LEFT JOIN sheets s ON s.exam_id = e.id AND s.user_id = e.user_id
+            WHERE e.user_id = ?
             GROUP BY e.id
             ORDER BY e.created_at DESC
-            """
+            """,
+            (user_id,),
         ).fetchall()
     return [row_to_dict(row) for row in rows]
 
 
-def get_exam(exam_id: str):
+def get_exam(exam_id: str, user_id: str | None = None):
     with connect() as conn:
-        row = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
+        if user_id:
+            row = conn.execute("SELECT * FROM exams WHERE id = ? AND user_id = ?", (exam_id, user_id)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM exams WHERE id = ?", (exam_id,)).fetchone()
     return row_to_dict(row)
 
 
-def save_exam(payload: dict, exam_id: str | None = None):
+def save_exam(payload: dict, exam_id: str | None = None, user_id: str | None = None):
     exam_id = exam_id or uuid.uuid4().hex
-    existing = get_exam(exam_id)
+    existing = get_exam(exam_id, user_id)
     ts = now_iso()
     student_count_raw = payload.get("student_count")
     student_count = None
@@ -184,6 +199,8 @@ def save_exam(payload: dict, exam_id: str | None = None):
         "notes": str(payload.get("notes") or "").strip(),
         "updated_at": ts,
     }
+    if user_id:
+        fields["user_id"] = user_id
     if not fields["name"]:
         raise ValueError("Vui lòng nhập tên kỳ thi")
     with connect() as conn:
@@ -202,70 +219,86 @@ def save_exam(payload: dict, exam_id: str | None = None):
                 f"INSERT INTO exams ({columns}) VALUES ({placeholders})",
                 list(fields.values()),
             )
-    return get_exam(exam_id)
+    return get_exam(exam_id, user_id)
 
 
-def delete_exam(exam_id: str):
+def delete_exam(exam_id: str, user_id: str | None = None):
     with connect() as conn:
-        conn.execute("DELETE FROM manual_corrections WHERE sheet_id IN (SELECT id FROM sheets WHERE exam_id=?)", (exam_id,))
-        conn.execute("DELETE FROM sheets WHERE exam_id=?", (exam_id,))
-        conn.execute("DELETE FROM jobs WHERE exam_id=?", (exam_id,))
-        conn.execute("DELETE FROM uploaded_files WHERE exam_id=?", (exam_id,))
-        conn.execute("DELETE FROM exam_notes WHERE exam_id=?", (exam_id,))
-        conn.execute("DELETE FROM exams WHERE id=?", (exam_id,))
+        if user_id:
+            conn.execute("DELETE FROM manual_corrections WHERE user_id=? AND sheet_id IN (SELECT id FROM sheets WHERE exam_id=? AND user_id=?)", (user_id, exam_id, user_id))
+            conn.execute("DELETE FROM sheets WHERE exam_id=? AND user_id=?", (exam_id, user_id))
+            conn.execute("DELETE FROM jobs WHERE exam_id=? AND user_id=?", (exam_id, user_id))
+            conn.execute("DELETE FROM uploaded_files WHERE exam_id=? AND user_id=?", (exam_id, user_id))
+            conn.execute("DELETE FROM exam_notes WHERE exam_id=?", (exam_id,))
+            conn.execute("DELETE FROM exams WHERE id=? AND user_id=?", (exam_id, user_id))
+        else:
+            conn.execute("DELETE FROM manual_corrections WHERE sheet_id IN (SELECT id FROM sheets WHERE exam_id=?)", (exam_id,))
+            conn.execute("DELETE FROM sheets WHERE exam_id=?", (exam_id,))
+            conn.execute("DELETE FROM jobs WHERE exam_id=?", (exam_id,))
+            conn.execute("DELETE FROM uploaded_files WHERE exam_id=?", (exam_id,))
+            conn.execute("DELETE FROM exam_notes WHERE exam_id=?", (exam_id,))
+            conn.execute("DELETE FROM exams WHERE id=?", (exam_id,))
 
 
-def create_job(job_id: str, exam_id: str, *, status: str, template_type: str, total_files: int, workdir: str):
+def create_job(job_id: str, exam_id: str, *, status: str, template_type: str, total_files: int, workdir: str, user_id: str | None = None):
     ts = now_iso()
     with connect() as conn:
         conn.execute(
             """
-            INSERT OR REPLACE INTO jobs (id, exam_id, created_at, updated_at, status, template_type, total_files, workdir)
-            VALUES (?, ?, COALESCE((SELECT created_at FROM jobs WHERE id=?), ?), ?, ?, ?, ?, ?)
+            INSERT OR REPLACE INTO jobs (id, exam_id, user_id, created_at, updated_at, status, template_type, total_files, workdir)
+            VALUES (?, ?, ?, COALESCE((SELECT created_at FROM jobs WHERE id=?), ?), ?, ?, ?, ?, ?)
             """,
-            (job_id, exam_id, job_id, ts, ts, status, template_type, total_files, workdir),
+            (job_id, exam_id, user_id, job_id, ts, ts, status, template_type, total_files, workdir),
         )
 
 
-def store_uploaded_file(exam_id: str, job_id: str, file_name: str, file_size: int, sha256: str):
+def store_uploaded_file(exam_id: str, job_id: str, file_name: str, file_size: int, sha256: str, user_id: str | None = None):
     with connect() as conn:
         conn.execute(
             """
-            INSERT INTO uploaded_files (id, exam_id, job_id, file_name, file_size, sha256, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO uploaded_files (id, exam_id, user_id, job_id, file_name, file_size, sha256, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (uuid.uuid4().hex, exam_id, job_id, file_name, int(file_size or 0), sha256, now_iso()),
+            (uuid.uuid4().hex, exam_id, user_id, job_id, file_name, int(file_size or 0), sha256, now_iso()),
         )
 
 
-def find_uploaded_by_hash(exam_id: str, sha256: str):
+def find_uploaded_by_hash(exam_id: str, sha256: str, user_id: str | None = None):
     with connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM uploaded_files WHERE exam_id=? AND sha256=? ORDER BY created_at DESC",
-            (exam_id, sha256),
-        ).fetchall()
+        if user_id:
+            rows = conn.execute(
+                "SELECT * FROM uploaded_files WHERE exam_id=? AND user_id=? AND sha256=? ORDER BY created_at DESC",
+                (exam_id, user_id, sha256),
+            ).fetchall()
+        else:
+            rows = []
     return [row_to_dict(row) for row in rows]
 
 
-def remove_uploaded_hash_for_exam(exam_id: str, sha256: str):
+def remove_uploaded_hash_for_exam(exam_id: str, sha256: str, user_id: str | None = None):
     with connect() as conn:
-        rows = conn.execute(
-            "SELECT * FROM uploaded_files WHERE exam_id=? AND sha256=?",
-            (exam_id, sha256),
-        ).fetchall()
+        if user_id:
+            rows = conn.execute(
+                "SELECT * FROM uploaded_files WHERE exam_id=? AND user_id=? AND sha256=?",
+                (exam_id, user_id, sha256),
+            ).fetchall()
+        else:
+            rows = []
         file_names = [row["file_name"] for row in rows]
         job_ids = [row["job_id"] for row in rows]
         for file_name in file_names:
             conn.execute(
-                "DELETE FROM manual_corrections WHERE sheet_id IN (SELECT id FROM sheets WHERE exam_id=? AND file_id=?)",
-                (exam_id, file_name),
+                "DELETE FROM manual_corrections WHERE user_id=? AND sheet_id IN (SELECT id FROM sheets WHERE exam_id=? AND user_id=? AND file_id=?)",
+                (user_id, exam_id, user_id, file_name),
             )
-            conn.execute("DELETE FROM sheets WHERE exam_id=? AND file_id=?", (exam_id, file_name))
-        conn.execute("DELETE FROM uploaded_files WHERE exam_id=? AND sha256=?", (exam_id, sha256))
+            if user_id:
+                conn.execute("DELETE FROM sheets WHERE exam_id=? AND user_id=? AND file_id=?", (exam_id, user_id, file_name))
+        if user_id:
+            conn.execute("DELETE FROM uploaded_files WHERE exam_id=? AND user_id=? AND sha256=?", (exam_id, user_id, sha256))
     return {"file_names": file_names, "job_ids": job_ids}
 
 
-def store_sheet(*, exam_id: str, job_id: str, row_index: int, row: dict):
+def store_sheet(*, exam_id: str, job_id: str, row_index: int, row: dict, user_id: str | None = None):
     ts = now_iso()
     file_id = str(row.get("file_id") or "")
     sheet_id = f"{job_id}:{row_index}:{file_id}"
@@ -280,11 +313,11 @@ def store_sheet(*, exam_id: str, job_id: str, row_index: int, row: dict):
             """
             INSERT OR REPLACE INTO sheets (
                 id, exam_id, job_id, row_index, file_id, original_image_path, checked_image_path,
-                auto_result_json, corrected_result_json, summary_json, status, created_at, updated_at
+                auto_result_json, corrected_result_json, summary_json, status, user_id, created_at, updated_at
             )
             VALUES (
                 ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT corrected_result_json FROM sheets WHERE id=?), ''),
-                ?, ?, COALESCE((SELECT created_at FROM sheets WHERE id=?), ?), ?
+                ?, ?, ?, COALESCE((SELECT created_at FROM sheets WHERE id=?), ?), ?
             )
             """,
             (
@@ -299,6 +332,7 @@ def store_sheet(*, exam_id: str, job_id: str, row_index: int, row: dict):
                 sheet_id,
                 json_dumps(summary),
                 "graded",
+                user_id,
                 sheet_id,
                 ts,
                 ts,
@@ -307,12 +341,18 @@ def store_sheet(*, exam_id: str, job_id: str, row_index: int, row: dict):
     return sheet_id
 
 
-def update_sheet_correction(job_id: str, row_index: int, corrected_row: dict, corrections: dict):
+def update_sheet_correction(job_id: str, row_index: int, corrected_row: dict, corrections: dict, user_id: str | None = None):
     with connect() as conn:
-        sheet = conn.execute(
-            "SELECT * FROM sheets WHERE job_id=? AND row_index=?",
-            (job_id, row_index),
-        ).fetchone()
+        if user_id:
+            sheet = conn.execute(
+                "SELECT * FROM sheets WHERE job_id=? AND row_index=? AND user_id=?",
+                (job_id, row_index, user_id),
+            ).fetchone()
+        else:
+            sheet = conn.execute(
+                "SELECT * FROM sheets WHERE job_id=? AND row_index=?",
+                (job_id, row_index),
+            ).fetchone()
         if not sheet:
             return None
         sheet_id = sheet["id"]
@@ -326,26 +366,32 @@ def update_sheet_correction(job_id: str, row_index: int, corrected_row: dict, co
                 sheet_id,
             ),
         )
-        existing = conn.execute("SELECT id FROM manual_corrections WHERE sheet_id=?", (sheet_id,)).fetchone()
+        existing = conn.execute("SELECT id FROM manual_corrections WHERE sheet_id=? AND (? IS NULL OR user_id=?)", (sheet_id, user_id, user_id)).fetchone()
         if existing:
             conn.execute(
-                "UPDATE manual_corrections SET corrections_json=?, updated_at=? WHERE sheet_id=?",
-                (json_dumps(corrections), ts, sheet_id),
+                "UPDATE manual_corrections SET corrections_json=?, updated_at=? WHERE sheet_id=? AND (? IS NULL OR user_id=?)",
+                (json_dumps(corrections), ts, sheet_id, user_id, user_id),
             )
         else:
             conn.execute(
-                "INSERT INTO manual_corrections (id, sheet_id, corrections_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
-                (uuid.uuid4().hex, sheet_id, json_dumps(corrections), ts, ts),
+                "INSERT INTO manual_corrections (id, sheet_id, user_id, corrections_json, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (uuid.uuid4().hex, sheet_id, user_id, json_dumps(corrections), ts, ts),
             )
         return sheet_id
 
 
-def reset_sheet_correction(job_id: str, row_index: int):
+def reset_sheet_correction(job_id: str, row_index: int, user_id: str | None = None):
     with connect() as conn:
-        sheet = conn.execute(
-            "SELECT * FROM sheets WHERE job_id=? AND row_index=?",
-            (job_id, row_index),
-        ).fetchone()
+        if user_id:
+            sheet = conn.execute(
+                "SELECT * FROM sheets WHERE job_id=? AND row_index=? AND user_id=?",
+                (job_id, row_index, user_id),
+            ).fetchone()
+        else:
+            sheet = conn.execute(
+                "SELECT * FROM sheets WHERE job_id=? AND row_index=?",
+                (job_id, row_index),
+            ).fetchone()
         if not sheet:
             return None
         ts = now_iso()
@@ -353,31 +399,38 @@ def reset_sheet_correction(job_id: str, row_index: int):
             "UPDATE sheets SET corrected_result_json='', updated_at=? WHERE id=?",
             (ts, sheet["id"]),
         )
-        conn.execute("DELETE FROM manual_corrections WHERE sheet_id=?", (sheet["id"],))
+        conn.execute("DELETE FROM manual_corrections WHERE sheet_id=? AND (? IS NULL OR user_id=?)", (sheet["id"], user_id, user_id))
         return sheet["id"]
 
 
-def delete_sheet(sheet_id: str):
+def delete_sheet(sheet_id: str, user_id: str | None = None):
     with connect() as conn:
-        sheet = conn.execute("SELECT * FROM sheets WHERE id=?", (sheet_id,)).fetchone()
+        if user_id:
+            sheet = conn.execute("SELECT * FROM sheets WHERE id=? AND user_id=?", (sheet_id, user_id)).fetchone()
+        else:
+            sheet = conn.execute("SELECT * FROM sheets WHERE id=?", (sheet_id,)).fetchone()
         if not sheet:
             return None
         item = row_to_dict(sheet)
-        conn.execute("DELETE FROM manual_corrections WHERE sheet_id=?", (sheet_id,))
+        conn.execute("DELETE FROM manual_corrections WHERE sheet_id=? AND (? IS NULL OR user_id=?)", (sheet_id, user_id, user_id))
         conn.execute(
-            "DELETE FROM uploaded_files WHERE exam_id=? AND job_id=? AND file_name=?",
-            (item.get("exam_id"), item.get("job_id"), item.get("file_id")),
+            "DELETE FROM uploaded_files WHERE exam_id=? AND job_id=? AND file_name=? AND (? IS NULL OR user_id=?)",
+            (item.get("exam_id"), item.get("job_id"), item.get("file_id"), user_id, user_id),
         )
         conn.execute("DELETE FROM sheets WHERE id=?", (sheet_id,))
         return item
 
 
-def list_jobs(exam_id: str | None = None):
+def list_jobs(exam_id: str | None = None, user_id: str | None = None):
+    if not user_id:
+        return []
     params = []
-    where = ""
+    where_parts = ["j.user_id=?"]
+    params.append(user_id)
     if exam_id:
-        where = "WHERE j.exam_id=?"
+        where_parts.append("j.exam_id=?")
         params.append(exam_id)
+    where = "WHERE " + " AND ".join(where_parts)
     with connect() as conn:
         rows = conn.execute(
             f"""
@@ -392,12 +445,16 @@ def list_jobs(exam_id: str | None = None):
     return [row_to_dict(row) for row in rows]
 
 
-def list_sheets(exam_id: str | None = None):
+def list_sheets(exam_id: str | None = None, user_id: str | None = None):
+    if not user_id:
+        return []
     params = []
-    where = ""
+    where_parts = ["s.user_id=?"]
+    params.append(user_id)
     if exam_id:
-        where = "WHERE s.exam_id=?"
+        where_parts.append("s.exam_id=?")
         params.append(exam_id)
+    where = "WHERE " + " AND ".join(where_parts)
     with connect() as conn:
         rows = conn.execute(
             f"""
@@ -420,9 +477,12 @@ def list_sheets(exam_id: str | None = None):
     return out
 
 
-def get_sheet(sheet_id: str):
+def get_sheet(sheet_id: str, user_id: str | None = None):
     with connect() as conn:
-        row = conn.execute("SELECT * FROM sheets WHERE id=?", (sheet_id,)).fetchone()
+        if user_id:
+            row = conn.execute("SELECT * FROM sheets WHERE id=? AND user_id=?", (sheet_id, user_id)).fetchone()
+        else:
+            row = conn.execute("SELECT * FROM sheets WHERE id=?", (sheet_id,)).fetchone()
     item = row_to_dict(row)
     if not item:
         return None
@@ -432,8 +492,8 @@ def get_sheet(sheet_id: str):
     return item
 
 
-def exam_summary(exam_id: str):
-    sheets = list_sheets(exam_id)
+def exam_summary(exam_id: str, user_id: str | None = None):
+    sheets = list_sheets(exam_id, user_id)
     scores = []
     review_count = 0
     for sheet in sheets:
